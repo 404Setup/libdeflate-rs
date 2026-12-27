@@ -161,3 +161,84 @@ fn test_parallel_insufficient_space() {
             || err.to_string().contains("Compression failed")
     );
 }
+
+#[test]
+fn test_parallel_flush_none_preserves_valid_bits() {
+    use libdeflate::compress::{CompressResult, Compressor as RawCompressor, FlushMode};
+    use std::mem::MaybeUninit;
+
+    let size = 256 * 1024 + 17;
+    let data: Vec<u8> = (0..size)
+        .map(|i: usize| (i.wrapping_mul(31) % 251) as u8)
+        .collect();
+    let mut comp = RawCompressor::new(1);
+    let mut out = vec![MaybeUninit::uninit(); RawCompressor::deflate_compress_bound(size) + 16];
+    let (res, written, valid_bits) = comp.compress(&data, &mut out, FlushMode::None);
+    assert_eq!(res, CompressResult::Success);
+    assert!(valid_bits < 8);
+
+    // Append a final static empty block right after `valid_bits` of the last byte.
+    let mut stream =
+        unsafe { std::slice::from_raw_parts(out.as_ptr().cast::<u8>(), written).to_vec() };
+    let mut bitbuf = 0u32;
+    let mut bitcount = valid_bits;
+    if bitcount > 0 {
+        bitbuf = stream.pop().unwrap() as u32 & ((1u32 << bitcount) - 1);
+    }
+    bitbuf |= 3u32 << bitcount; // BFINAL=1, BTYPE=01 (static)
+    bitcount += 10; // + 7-bit EOB (0)
+    while bitcount > 0 {
+        stream.push((bitbuf & 0xFF) as u8);
+        bitbuf >>= 8;
+        bitcount = bitcount.saturating_sub(8);
+    }
+
+    let mut decoded = vec![0u8; size];
+    assert_eq!(
+        libdeflater::Decompressor::new()
+            .deflate_decompress(&stream, &mut decoded)
+            .unwrap(),
+        size
+    );
+    assert_eq!(decoded, data);
+}
+
+#[test]
+fn test_near_optimal_multiblock_roundtrip() {
+    // Alternating compressible/incompressible sections trigger block splits below 32 KiB.
+    let mut data = Vec::with_capacity(90_000);
+    for i in 0..10_000u32 {
+        data.push(b'a' + (i % 4) as u8);
+    }
+    let mut s = 0x1234_5678u32;
+    for _ in 0..12_000 {
+        s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+        data.push((s >> 24) as u8);
+    }
+    for i in 0..20_000u32 {
+        data.push((i % 7) as u8);
+    }
+    for _ in 0..12_000 {
+        s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+        data.push((s >> 24) as u8);
+    }
+    for i in 0..36_000u32 {
+        data.push(b'A' + (i % 3) as u8);
+    }
+
+    let mut comp = Compressor::new(10).unwrap();
+    let compressed = comp.compress_deflate(&data).unwrap();
+    let mut decoded = vec![0u8; data.len()];
+    assert_eq!(
+        libdeflater::Decompressor::new()
+            .deflate_decompress(&compressed, &mut decoded)
+            .unwrap(),
+        data.len()
+    );
+    assert_eq!(decoded, data);
+
+    let mut raw = libdeflate::compress::Compressor::new(10);
+    let (res, est) = raw.compress_to_size(&data, true);
+    assert_eq!(res, libdeflate::compress::CompressResult::Success);
+    assert!(est > 0);
+}

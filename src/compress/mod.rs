@@ -667,7 +667,7 @@ impl Compressor {
             let chunk_size = 256 * 1024;
             let num_chunks = input.len().div_ceil(chunk_size);
 
-            let compressed_chunks_res: Vec<io::Result<Vec<u8>>> = input
+            let compressed_chunks_res: Vec<io::Result<(Vec<u8>, u32)>> = input
                 .par_chunks(chunk_size)
                 .enumerate()
                 .map_init(
@@ -689,19 +689,20 @@ impl Compressor {
 
                         let buf_uninit = &mut buf.spare_capacity_mut()[..bound];
 
-                        let (res, size, _) = compressor.compress(chunk, buf_uninit, mode);
+                        let (res, size, valid_bits) = compressor.compress(chunk, buf_uninit, mode);
                         if res == CompressResult::Success {
                             assert!(size <= bound);
                             // SAFETY: successful compression initialized the first `size` bytes.
                             unsafe { buf.set_len(size) };
-                            if size < buf.capacity() / 2 {
-                                Ok(buf.to_vec())
+                            let out = if size < buf.capacity() / 2 {
+                                buf.to_vec()
                             } else {
-                                Ok(std::mem::replace(
+                                std::mem::replace(
                                     buf,
                                     Vec::with_capacity(chunk_size + chunk_size / 2),
-                                ))
-                            }
+                                )
+                            };
+                            Ok((out, valid_bits))
                         } else {
                             Err(io::Error::other("Compression failed"))
                         }
@@ -710,9 +711,10 @@ impl Compressor {
                 .collect();
 
             let mut out_idx = 0;
+            let mut last_valid_bits = 0;
             for res in compressed_chunks_res {
                 match res {
-                    Ok(data) => {
+                    Ok((data, valid_bits)) => {
                         if out_idx + data.len() > output.len() {
                             return (CompressResult::InsufficientSpace, 0, 0);
                         }
@@ -724,11 +726,12 @@ impl Compressor {
                             );
                         }
                         out_idx += data.len();
+                        last_valid_bits = valid_bits;
                     }
                     Err(_) => return (CompressResult::InsufficientSpace, 0, 0),
                 }
             }
-            return (CompressResult::Success, out_idx, 0);
+            return (CompressResult::Success, out_idx, last_valid_bits);
         }
 
         let mut bs = Bitstream::new(output);
@@ -966,6 +969,9 @@ impl Compressor {
             } else {
                 pos += 1;
             }
+        }
+        if in_idx + processed < input.len() {
+            mf.reset();
         }
 
         self.sequences.clear();
@@ -1772,6 +1778,9 @@ impl Compressor {
             } else {
                 pos += 1;
             }
+        }
+        if start_pos + processed < input.len() {
+            mf.reset();
         }
 
         self.sequences.clear();

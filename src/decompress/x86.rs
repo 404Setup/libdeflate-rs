@@ -2144,7 +2144,9 @@ pub unsafe fn decompress_bmi2_ptr(
                         let out_ptr_end = out_ptr_start.add(out_len);
                         let mut out_next = out_ptr_start.add(out_idx);
 
-                        while in_next.add(15) <= in_ptr_end && out_next.add(258) <= out_ptr_end {
+                        while in_ptr_end.offset_from(in_next) >= 15
+                            && out_ptr_end.offset_from(out_next) >= 258
+                        {
                             if bitsleft < 32 {
                                 let word = (in_next as *const u64).read_unaligned();
                                 let word = u64::from_le(word);

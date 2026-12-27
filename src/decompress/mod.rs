@@ -554,6 +554,7 @@ impl Decompressor {
             extra_bits: _,
         } = self.state
         {
+            let checkpoint = (*in_idx, self.bitbuf, self.bitsleft);
             refill_bits!(input, *in_idx, self.bitbuf, self.bitsleft);
             let mut entry =
                 self.offset_decode_table[(self.bitbuf as usize) & ((1 << OFFSET_TABLEBITS) - 1)];
@@ -561,6 +562,7 @@ impl Decompressor {
                 if entry & HUFFDEC_SUBTABLE_POINTER != 0 {
                     let main_bits = entry & 0xFF;
                     if self.bitsleft < main_bits {
+                        (*in_idx, self.bitbuf, self.bitsleft) = checkpoint;
                         return DecompressResult::ShortInput;
                     }
                     self.bitbuf >>= main_bits;
@@ -576,8 +578,10 @@ impl Decompressor {
                     return DecompressResult::BadData;
                 }
             }
+            let saved_bitbuf = self.bitbuf;
             let total_bits = entry & 0xFF;
             if self.bitsleft < total_bits {
+                (*in_idx, self.bitbuf, self.bitsleft) = checkpoint;
                 return DecompressResult::ShortInput;
             }
             self.bitbuf >>= total_bits;
@@ -586,9 +590,7 @@ impl Decompressor {
             let len = (entry >> 8) & 0xFF;
             let extra_bits = total_bits - len;
             if extra_bits > 0 {
-                offset += (self.bitbuf as usize) & ((1 << extra_bits) - 1);
-                self.bitbuf >>= extra_bits;
-                self.bitsleft -= extra_bits;
+                offset += ((saved_bitbuf >> len) as usize) & ((1 << extra_bits) - 1);
             }
 
             if offset > *out_idx {
@@ -596,7 +598,8 @@ impl Decompressor {
             }
             let dest = *out_idx;
             let src = dest - offset;
-            if dest + length > out_len {
+            if length > out_len - dest {
+                (*in_idx, self.bitbuf, self.bitsleft) = checkpoint;
                 return DecompressResult::InsufficientSpace;
             }
             unsafe {
@@ -665,7 +668,9 @@ impl Decompressor {
         let mut out_next = unsafe { out_ptr_start.add(*out_idx) };
 
         unsafe {
-            while in_next.add(15) <= in_ptr_end && out_next.add(258) <= out_ptr_end {
+            while in_ptr_end.offset_from(in_next) >= 15
+                && out_ptr_end.offset_from(out_next) >= 258
+            {
                 if bitsleft < 32 {
                     let word = (in_next as *const u64).read_unaligned();
                     let word = u64::from_le(word);
@@ -1099,7 +1104,7 @@ impl Decompressor {
                 }
                 let dest = *out_idx;
                 let src = dest - offset;
-                if dest + length > out_len {
+                if length > out_len - dest {
                     (*in_idx, self.bitbuf, self.bitsleft) = checkpoint;
                     return DecompressResult::InsufficientSpace;
                 }
@@ -1580,5 +1585,117 @@ fn build_decode_table(
                 return true;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_block_body_offset_extra_bits_and_rollback() {
+        // Static offset code 6 (0b00110 reversed => 0b01100, 5 bits) has base 9 and 2 extra bits.
+        // With extra bits = 2 (0b10), offset = 11. Followed by 7-bit EOB (0b0000000).
+        let bits: u64 = 0b01100 | (0b10 << 5) | (0 << 7);
+        let input = (bits as u16).to_le_bytes();
+
+        let mut d = Decompressor::new();
+        d.load_static_huffman_codes();
+        d.is_final_block = true;
+        d.state = DecompressorState::BlockBodyOffset {
+            length: 4,
+            extra_bits: 0,
+        };
+
+        // First test InsufficientSpace rollback: must preserve offset bits in state.
+        let mut out = b"ABCDEFGHIJKxxxx".to_vec();
+        let mut out_idx = 11;
+        let (res, consumed, _) = d.decompress_streaming(&input, &mut out[..14], &mut out_idx);
+        assert_eq!(res, DecompressResult::InsufficientSpace);
+        assert_eq!(out_idx, 11);
+        assert!(matches!(
+            d.state,
+            DecompressorState::BlockBodyOffset { length: 4, .. }
+        ));
+
+        // Now resume with enough output space; must copy "ABCD" from offset 11 and decode EOB.
+        let (res, _, _) = d.decompress_streaming(&input[consumed..], &mut out, &mut out_idx);
+        assert_eq!(res, DecompressResult::Success);
+        assert_eq!(out_idx, 15);
+        assert_eq!(&out[11..15], b"ABCD");
+
+        // Also test ShortInput rollback on a split offset + extra bits stream.
+        let mut d2 = Decompressor::new();
+        d2.load_static_huffman_codes();
+        d2.is_final_block = true;
+        d2.state = DecompressorState::BlockBodyOffset {
+            length: 4,
+            extra_bits: 0,
+        };
+        d2.bitbuf = 0b01100;
+        d2.bitsleft = 5;
+        let mut out2 = b"ABCDEFGHIJKxxxx".to_vec();
+        let mut out_idx2 = 11;
+        let (res_short, consumed2, _) = d2.decompress_streaming(&[], &mut out2, &mut out_idx2);
+        assert_eq!(res_short, DecompressResult::ShortInput);
+        assert_eq!(consumed2, 0);
+        assert_eq!(d2.bitbuf, 0b01100);
+        assert_eq!(d2.bitsleft, 5);
+
+        let rest = [0b10u8, 0u8];
+        let (res_done, _, _) = d2.decompress_streaming(&rest, &mut out2, &mut out_idx2);
+        assert_eq!(res_done, DecompressResult::Success);
+        assert_eq!(&out2[11..15], b"ABCD");
+    }
+
+    #[test]
+    fn test_block_body_offset_subtable_rollback() {
+        // Build an offset table with a 9-bit code for symbol 6 (base 9, 2 extra bits)
+        // plus 1-bit code for symbol 0 so it forms a complete Huffman tree with a subtable.
+        let mut d = Decompressor::new();
+        let mut litlen_lens = [0u8; DEFLATE_NUM_LITLEN_SYMS];
+        litlen_lens[DEFLATE_END_OF_BLOCK] = 1;
+        d.lens[..257].copy_from_slice(&litlen_lens[..257]);
+        assert!(d.build_litlen_decode_table(257));
+
+        let mut off_lens = [0u8; DEFLATE_NUM_OFFSET_SYMS];
+        off_lens[0] = 1;
+        off_lens[1] = 2;
+        off_lens[2] = 3;
+        off_lens[3] = 4;
+        off_lens[4] = 5;
+        off_lens[5] = 6;
+        off_lens[7] = 7;
+        off_lens[8] = 8;
+        off_lens[6] = 9;
+        off_lens[9] = 9;
+        d.lens[257..257 + 10].copy_from_slice(&off_lens[..10]);
+        assert!(d.build_offset_decode_table(257, 10));
+
+        // Canonical Huffman codeword for sym 6 (first of the two 9-bit codes: 111111110, reversed = 0x0FF).
+        // Followed by 2 extra bits = 0b10 (offset = 9 + 2 = 11), then 1-bit EOB = 0.
+        let bits: u64 = 0x0FF | (0b10 << 9) | (0 << 11);
+        let input = (bits as u16).to_le_bytes();
+
+        // ShortInput after consuming main_bits must restore checkpoint (consumed, bitbuf, bitsleft).
+        d.is_final_block = true;
+        d.state = DecompressorState::BlockBodyOffset {
+            length: 4,
+            extra_bits: 0,
+        };
+        let mut out = b"ABCDEFGHIJKxxxx".to_vec();
+        let mut out_idx = 11;
+        let (res_short, consumed, _) =
+            d.decompress_streaming(&input[..1], &mut out, &mut out_idx);
+        assert_eq!(res_short, DecompressResult::ShortInput);
+        assert_eq!(consumed, 0);
+        assert_eq!(d.bitsleft, 0);
+        assert_eq!(d.bitbuf, 0);
+
+        // Resume with full input; must decode offset 11 and copy "ABCD".
+        let (res_done, _, _) = d.decompress_streaming(&input[consumed..], &mut out, &mut out_idx);
+        assert_eq!(res_done, DecompressResult::Success);
+        assert_eq!(out_idx, 15);
+        assert_eq!(&out[11..15], b"ABCD");
     }
 }
