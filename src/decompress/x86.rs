@@ -2157,6 +2157,8 @@ pub unsafe fn decompress_bmi2_ptr(
                             let table_idx = _bzhi_u64(bitbuf, d.litlen_tablebits as u32) as usize;
                             let mut entry = *d.litlen_decode_table.get_unchecked(table_idx);
 
+                            let outer_saved_bitbuf = bitbuf;
+                            let outer_saved_bitsleft = bitsleft;
                             if entry & HUFFDEC_EXCEPTIONAL != 0 {
                                 if entry & HUFFDEC_END_OF_BLOCK != 0 {
                                     bitbuf >>= entry as u8;
@@ -2165,8 +2167,6 @@ pub unsafe fn decompress_bmi2_ptr(
                                     break;
                                 }
                                 if entry & HUFFDEC_SUBTABLE_POINTER != 0 {
-                                    let saved_bitbuf = bitbuf;
-                                    let saved_bitsleft = bitsleft;
                                     let main_bits = entry & 0xFF;
                                     bitbuf >>= main_bits;
                                     bitsleft -= main_bits;
@@ -2183,8 +2183,8 @@ pub unsafe fn decompress_bmi2_ptr(
                                             eob_found = true;
                                             break;
                                         }
-                                        bitbuf = saved_bitbuf;
-                                        bitsleft = saved_bitsleft;
+                                        bitbuf = outer_saved_bitbuf;
+                                        bitsleft = outer_saved_bitsleft;
                                         break;
                                     }
                                 } else {
@@ -2195,6 +2195,8 @@ pub unsafe fn decompress_bmi2_ptr(
                             let saved_bitbuf = bitbuf;
                             let total_bits = entry & 0xFF;
                             if bitsleft < total_bits {
+                                bitbuf = outer_saved_bitbuf;
+                                bitsleft = outer_saved_bitsleft;
                                 break;
                             }
                             bitbuf >>= total_bits;
@@ -2235,8 +2237,15 @@ pub unsafe fn decompress_bmi2_ptr(
                                         entry = *d
                                             .offset_decode_table
                                             .get_unchecked(subtable_idx + sub_idx);
+                                        if entry & HUFFDEC_EXCEPTIONAL != 0 {
+                                            in_idx = in_next.offset_from(in_ptr_start) as usize;
+                                            out_idx = out_next.offset_from(out_ptr_start) as usize;
+                                            return (DecompressResult::BadData, in_idx, out_idx);
+                                        }
                                     } else {
-                                        break;
+                                        in_idx = in_next.offset_from(in_ptr_start) as usize;
+                                        out_idx = out_next.offset_from(out_ptr_start) as usize;
+                                        return (DecompressResult::BadData, in_idx, out_idx);
                                     }
                                 }
 
@@ -2254,7 +2263,8 @@ pub unsafe fn decompress_bmi2_ptr(
 
                                 let current_out_idx = out_next.offset_from(out_ptr_start) as usize;
                                 if offset > current_out_idx {
-                                    break;
+                                    in_idx = in_next.offset_from(in_ptr_start) as usize;
+                                    return (DecompressResult::BadData, in_idx, current_out_idx);
                                 }
 
                                 let src = out_next.sub(offset);

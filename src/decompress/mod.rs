@@ -114,6 +114,7 @@ impl Decompressor {
             DEFLATE_MAX_PRE_CODEWORD_LEN,
             &mut self.sorted_syms,
             None,
+            false,
         )
     }
 
@@ -127,6 +128,7 @@ impl Decompressor {
             DEFLATE_MAX_LITLEN_CODEWORD_LEN,
             &mut self.sorted_syms,
             Some(&mut self.litlen_tablebits),
+            false,
         )
     }
 
@@ -144,6 +146,7 @@ impl Decompressor {
             DEFLATE_MAX_OFFSET_CODEWORD_LEN,
             &mut self.sorted_syms,
             None,
+            true,
         )
     }
 
@@ -521,6 +524,9 @@ impl Decompressor {
         if res_huffman != DecompressResult::Success {
             return res_huffman;
         }
+        if self.lens[DEFLATE_END_OF_BLOCK] == 0 {
+            return DecompressResult::BadData;
+        }
 
         // Either builder can overwrite cached tables before reporting failure.
         self.static_codes_loaded = false;
@@ -551,17 +557,24 @@ impl Decompressor {
             refill_bits!(input, *in_idx, self.bitbuf, self.bitsleft);
             let mut entry =
                 self.offset_decode_table[(self.bitbuf as usize) & ((1 << OFFSET_TABLEBITS) - 1)];
-            if entry & HUFFDEC_SUBTABLE_POINTER != 0 {
-                let main_bits = entry & 0xFF;
-                if self.bitsleft < main_bits {
-                    return DecompressResult::ShortInput;
+            if entry & HUFFDEC_EXCEPTIONAL != 0 {
+                if entry & HUFFDEC_SUBTABLE_POINTER != 0 {
+                    let main_bits = entry & 0xFF;
+                    if self.bitsleft < main_bits {
+                        return DecompressResult::ShortInput;
+                    }
+                    self.bitbuf >>= main_bits;
+                    self.bitsleft -= main_bits;
+                    let subtable_idx = (entry >> 16) as usize;
+                    let subtable_bits = (entry >> 8) & 0x3F;
+                    entry = self.offset_decode_table
+                        [subtable_idx + ((self.bitbuf as usize) & ((1 << subtable_bits) - 1))];
+                    if entry & HUFFDEC_EXCEPTIONAL != 0 {
+                        return DecompressResult::BadData;
+                    }
+                } else {
+                    return DecompressResult::BadData;
                 }
-                self.bitbuf >>= main_bits;
-                self.bitsleft -= main_bits;
-                let subtable_idx = (entry >> 16) as usize;
-                let subtable_bits = (entry >> 8) & 0x3F;
-                entry = self.offset_decode_table
-                    [subtable_idx + ((self.bitbuf as usize) & ((1 << subtable_bits) - 1))];
             }
             let total_bits = entry & 0xFF;
             if self.bitsleft < total_bits {
@@ -714,8 +727,19 @@ impl Decompressor {
                             off_entry = *self.offset_decode_table.get_unchecked(
                                 subtable_idx + ((bitbuf as usize) & ((1 << subtable_bits) - 1)),
                             );
+                            if off_entry & HUFFDEC_EXCEPTIONAL != 0 {
+                                self.bitbuf = bitbuf;
+                                self.bitsleft = bitsleft;
+                                *in_idx = in_next.offset_from(in_ptr_start) as usize;
+                                *out_idx = out_next.offset_from(out_ptr_start) as usize;
+                                return DecompressResult::BadData;
+                            }
                         } else {
-                            break;
+                            self.bitbuf = bitbuf;
+                            self.bitsleft = bitsleft;
+                            *in_idx = in_next.offset_from(in_ptr_start) as usize;
+                            *out_idx = out_next.offset_from(out_ptr_start) as usize;
+                            return DecompressResult::BadData;
                         }
                     }
 
@@ -735,7 +759,11 @@ impl Decompressor {
 
                     let current_out_idx = out_next.offset_from(out_ptr_start) as usize;
                     if offset > current_out_idx {
-                        break;
+                        self.bitbuf = bitbuf;
+                        self.bitsleft = bitsleft;
+                        *in_idx = in_next.offset_from(in_ptr_start) as usize;
+                        *out_idx = current_out_idx;
+                        return DecompressResult::BadData;
                     }
 
                     let src = out_next.sub(offset);
@@ -865,8 +893,11 @@ impl Decompressor {
                                         + ((self.bitbuf as usize) & ((1 << subtable_bits) - 1)),
                                 )
                             };
+                            if off_entry & HUFFDEC_EXCEPTIONAL != 0 {
+                                return DecompressResult::BadData;
+                            }
                         } else {
-                            break;
+                            return DecompressResult::BadData;
                         }
                     }
 
@@ -998,6 +1029,8 @@ impl Decompressor {
                         }
                         return DecompressResult::BadData;
                     }
+                } else {
+                    return DecompressResult::BadData;
                 }
             }
             let saved_bitbuf = self.bitbuf;
@@ -1027,18 +1060,25 @@ impl Decompressor {
                 refill_bits!(input, *in_idx, self.bitbuf, self.bitsleft);
                 let mut entry = self.offset_decode_table
                     [(self.bitbuf as usize) & ((1 << OFFSET_TABLEBITS) - 1)];
-                if entry & HUFFDEC_SUBTABLE_POINTER != 0 {
-                    let main_bits = entry & 0xFF;
-                    if self.bitsleft < main_bits {
-                        (*in_idx, self.bitbuf, self.bitsleft) = checkpoint;
-                        return DecompressResult::ShortInput;
+                if entry & HUFFDEC_EXCEPTIONAL != 0 {
+                    if entry & HUFFDEC_SUBTABLE_POINTER != 0 {
+                        let main_bits = entry & 0xFF;
+                        if self.bitsleft < main_bits {
+                            (*in_idx, self.bitbuf, self.bitsleft) = checkpoint;
+                            return DecompressResult::ShortInput;
+                        }
+                        self.bitbuf >>= main_bits;
+                        self.bitsleft -= main_bits;
+                        let subtable_idx = (entry >> 16) as usize;
+                        let subtable_bits = (entry >> 8) & 0x3F;
+                        entry = self.offset_decode_table
+                            [subtable_idx + ((self.bitbuf as usize) & ((1 << subtable_bits) - 1))];
+                        if entry & HUFFDEC_EXCEPTIONAL != 0 {
+                            return DecompressResult::BadData;
+                        }
+                    } else {
+                        return DecompressResult::BadData;
                     }
-                    self.bitbuf >>= main_bits;
-                    self.bitsleft -= main_bits;
-                    let subtable_idx = (entry >> 16) as usize;
-                    let subtable_bits = (entry >> 8) & 0x3F;
-                    entry = self.offset_decode_table
-                        [subtable_idx + ((self.bitbuf as usize) & ((1 << subtable_bits) - 1))];
                 }
                 let saved_bitbuf = self.bitbuf;
                 let total_bits = entry & 0xFF;
@@ -1200,11 +1240,17 @@ impl Decompressor {
             }
             let xlen = u16::from_le_bytes([input[in_idx], input[in_idx + 1]]) as usize;
             in_idx += 2 + xlen;
+            if in_idx > input.len() {
+                return (DecompressResult::ShortInput, 0, 0);
+            }
         }
 
         if flg & GZIP_FNAME != 0 {
             while in_idx < input.len() && input[in_idx] != 0 {
                 in_idx += 1;
+            }
+            if in_idx >= input.len() {
+                return (DecompressResult::ShortInput, 0, 0);
             }
             in_idx += 1;
         }
@@ -1212,6 +1258,9 @@ impl Decompressor {
         if flg & GZIP_FCOMMENT != 0 {
             while in_idx < input.len() && input[in_idx] != 0 {
                 in_idx += 1;
+            }
+            if in_idx >= input.len() {
+                return (DecompressResult::ShortInput, 0, 0);
             }
             in_idx += 1;
         }
@@ -1362,11 +1411,12 @@ fn build_decode_table(
     max_codeword_len: usize,
     sorted_syms: &mut [u16],
     table_bits_ret: Option<&mut usize>,
+    allow_empty: bool,
 ) -> bool {
     let mut len_counts = [0u32; DEFLATE_MAX_CODEWORD_LEN + 1];
     let mut offsets = [0u32; DEFLATE_MAX_CODEWORD_LEN + 1];
     for &len in lens {
-        if len as usize > DEFLATE_MAX_CODEWORD_LEN {
+        if len as usize > max_codeword_len {
             return false;
         }
         len_counts[len as usize] += 1;
@@ -1398,15 +1448,19 @@ fn build_decode_table(
         return false;
     }
     if codespace_used < (1 << actual_max_len) {
-        let sym;
         if codespace_used == 0 {
-            sym = 0;
-        } else {
-            if codespace_used != (1 << (actual_max_len - 1)) || len_counts[1] != 1 {
+            if !allow_empty {
                 return false;
             }
-            sym = sorted_syms[offsets[0] as usize] as usize;
+            for entry in &mut decode_table[..(1 << table_bits)] {
+                *entry = HUFFDEC_EXCEPTIONAL;
+            }
+            return true;
         }
+        if codespace_used != (1 << (actual_max_len - 1)) || len_counts[1] != 1 {
+            return false;
+        }
+        let sym = sorted_syms[offsets[0] as usize] as usize;
         let entry = make_decode_table_entry(decode_results, sym, 1);
         for i in 0..(1 << table_bits) {
             decode_table[i] = entry;

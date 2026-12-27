@@ -66,6 +66,11 @@ macro_rules! adler32_tail {
                     let b1 = v >> 8;
                     $s2 += ($s1 << 1) + $s1 + (b0 * 3) + (b1 * 2) + b2;
                     $s1 += b0 + b1 + b2;
+                    #[allow(unused_assignments)]
+                    {
+                        $ptr = $ptr.add(3);
+                        $len = 0;
+                    }
                 }
                 2 => {
                     let v = ($ptr as *const u16).read_unaligned() as u32;
@@ -73,11 +78,21 @@ macro_rules! adler32_tail {
                     let b1 = v >> 8;
                     $s2 += ($s1 << 1) + (b0 * 2) + b1;
                     $s1 += b0 + b1;
+                    #[allow(unused_assignments)]
+                    {
+                        $ptr = $ptr.add(2);
+                        $len = 0;
+                    }
                 }
                 1 => {
                     let b0 = *$ptr as u32;
                     $s2 += $s1 + b0;
                     $s1 += b0;
+                    #[allow(unused_assignments)]
+                    {
+                        $ptr = $ptr.add(1);
+                        $len = 0;
+                    }
                 }
                 _ => {}
             }
@@ -753,41 +768,6 @@ pub unsafe fn adler32_x86_avx2_vnni(adler: u32, p: &[u8]) -> u32 {
             data = &data[processed..];
         }
 
-        while chunk_n >= 128 {
-            let v_zero = _mm256_setzero_si256();
-            let d1 = _mm256_loadu_si256(data.as_ptr() as *const _);
-            let d2 = _mm256_loadu_si256(data.as_ptr().add(32) as *const _);
-            let d3 = _mm256_loadu_si256(data.as_ptr().add(64) as *const _);
-            let d4 = _mm256_loadu_si256(data.as_ptr().add(96) as *const _);
-
-            let u1 = _mm256_dpbusd_epi32(v_zero, d1, ones);
-            let u2 = _mm256_dpbusd_epi32(v_zero, d2, ones);
-            let u3 = _mm256_dpbusd_epi32(v_zero, d3, ones);
-            let u4 = _mm256_dpbusd_epi32(v_zero, d4, ones);
-
-            let p1 = _mm256_dpbusd_epi32(v_zero, d1, mults);
-            let p2 = _mm256_dpbusd_epi32(v_zero, d2, mults);
-            let p3 = _mm256_dpbusd_epi32(v_zero, d3, mults);
-            let p4 = _mm256_dpbusd_epi32(v_zero, d4, mults);
-
-            v_s2 = _mm256_add_epi32(
-                v_s2,
-                _mm256_add_epi32(_mm256_add_epi32(p1, p2), _mm256_add_epi32(p3, p4)),
-            );
-
-            let s1_x4 = _mm256_slli_epi32(v_s1, 2);
-            let u12 = _mm256_add_epi32(u1, u2);
-            let u12_x2 = _mm256_add_epi32(u12, u12);
-            let inc = _mm256_add_epi32(_mm256_add_epi32(u1, u12_x2), u3);
-            v_s1_sums = _mm256_add_epi32(v_s1_sums, _mm256_add_epi32(s1_x4, inc));
-
-            let total_u = _mm256_add_epi32(u12, _mm256_add_epi32(u3, u4));
-            v_s1 = _mm256_add_epi32(v_s1, total_u);
-
-            data = &data[128..];
-            chunk_n -= 128;
-        }
-
         while chunk_n >= 32 {
             let d = _mm256_loadu_si256(data.as_ptr() as *const __m256i);
             v_s1_sums = _mm256_add_epi32(v_s1_sums, v_s1);
@@ -857,7 +837,7 @@ pub unsafe fn adler32_x86_avx2_vnni(adler: u32, p: &[u8]) -> u32 {
     (s2 << 16) | s1
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn hsum_epi32_avx256(v: __m256i) -> u32 {
     let v128 = _mm_add_epi32(

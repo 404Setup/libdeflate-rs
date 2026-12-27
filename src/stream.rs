@@ -250,6 +250,7 @@ pub struct DeflateDecoder<R: Read> {
     read_pos: usize,
     write_pos: usize,
     done: bool,
+    failed: bool,
 }
 
 impl<R: Read> DeflateDecoder<R> {
@@ -264,12 +265,19 @@ impl<R: Read> DeflateDecoder<R> {
             read_pos: 0,
             write_pos: 0,
             done: false,
+            failed: false,
         }
     }
 }
 
 impl<R: Read> Read for DeflateDecoder<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.failed {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "deflate decompression failed",
+            ));
+        }
         if buf.is_empty() {
             return Ok(0);
         }
@@ -300,6 +308,7 @@ impl<R: Read> Read for DeflateDecoder<R> {
             );
             self.input_pos += consumed;
             if res == DecompressResult::BadData {
+                self.failed = true;
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "deflate decompression failed",

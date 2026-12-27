@@ -200,3 +200,322 @@ fn one_shot_reports_stream_end_before_trailing_bytes() {
         }
     }
 }
+
+struct BitWriter {
+    bits: Vec<u8>,
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        Self { bits: Vec::new() }
+    }
+    fn write(&mut self, value: u32, count: u32) {
+        for i in 0..count {
+            let bit = if i < 32 { (value >> i) & 1 } else { 0 };
+            self.bits.push(bit as u8);
+        }
+    }
+    fn write_huff(&mut self, code: u32, len: u32) {
+        for i in (0..len).rev() {
+            self.bits.push(((code >> i) & 1) as u8);
+        }
+    }
+    fn finish(self) -> Vec<u8> {
+        self.bits
+            .chunks(8)
+            .map(|c| c.iter().enumerate().fold(0, |b, (i, &bit)| b | (bit << i)))
+            .collect()
+    }
+}
+
+fn build_dynamic_stream(
+    litlen_lens: &[u8],
+    offset_lens: &[u8],
+    body_fn: impl FnOnce(&mut BitWriter),
+) -> Vec<u8> {
+    let mut bw = BitWriter::new();
+    bw.write(5, 3);
+    bw.write((litlen_lens.len() - 257) as u32, 5);
+    bw.write((offset_lens.len() - 1) as u32, 5);
+    bw.write(15, 4);
+    for sym in [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ] {
+        bw.write(if sym < 13 { 4 } else { 5 }, 3);
+    }
+    for &sym in litlen_lens.iter().chain(offset_lens.iter()) {
+        let (code, len) = if sym < 13 {
+            (sym as u32, 4)
+        } else {
+            (sym as u32 + 13, 5)
+        };
+        bw.write_huff(code, len);
+    }
+    body_fn(&mut bw);
+    bw.finish()
+}
+
+fn static_match_stream(offset: usize, length: usize, prefix_len: usize, pad_bytes: usize) -> Vec<u8> {
+    let mut bw = BitWriter::new();
+    bw.write(3, 3);
+    for i in 0..prefix_len {
+        let byte = (i % 97) as u8;
+        bw.write_huff(0b00110000 + byte as u32, 8);
+    }
+    let len_bases = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    let len_extras = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    let lslot = (0..len_bases.len())
+        .find(|&s| s + 1 == len_bases.len() || length < len_bases[s + 1])
+        .unwrap();
+    let lsym = 257 + lslot;
+    if lsym <= 279 {
+        bw.write_huff((lsym - 256) as u32, 7);
+    } else {
+        bw.write_huff(0b11000000 + (lsym - 280) as u32, 8);
+    }
+    if len_extras[lslot] > 0 {
+        bw.write((length - len_bases[lslot]) as u32, len_extras[lslot] as u32);
+    }
+
+    let off_bases = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    let off_extras = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+    let oslot = (0..off_bases.len())
+        .find(|&s| s + 1 == off_bases.len() || offset < off_bases[s + 1])
+        .unwrap();
+    bw.write_huff(oslot as u32, 5);
+    if off_extras[oslot] > 0 {
+        bw.write((offset - off_bases[oslot]) as u32, off_extras[oslot] as u32);
+    }
+
+    bw.write_huff(0, 7);
+    let mut out = bw.finish();
+    out.resize(out.len() + pad_bytes, 0);
+    out
+}
+
+#[test]
+fn rejects_invalid_back_reference_in_fast_and_fallback_paths() {
+    for pad_bytes in [0, 32] {
+        let input = static_match_stream(10, 5, 2, pad_bytes);
+        let mut out = vec![0u8; 1024];
+        assert_eq!(
+            Decompressor::new().decompress(&input, &mut out).0,
+            DecompressResult::BadData,
+            "one-shot pad={pad_bytes}"
+        );
+        let mut out_idx = 0;
+        assert_eq!(
+            Decompressor::new()
+                .decompress_streaming(&input, &mut out, &mut out_idx)
+                .0,
+            DecompressResult::BadData,
+            "streaming pad={pad_bytes}"
+        );
+    }
+}
+
+#[test]
+fn rejects_invalid_dynamic_huffman_tables_and_empty_offset_use() {
+    // All-zero precode table.
+    let mut bw = BitWriter::new();
+    bw.write(5, 3);
+    bw.write(0, 5);
+    bw.write(0, 5);
+    bw.write(0, 4);
+    bw.write(0, 12);
+    bw.write(0, 516);
+    let zero_precode = bw.finish();
+    assert_eq!(
+        Decompressor::new()
+            .decompress(&zero_precode, &mut [0u8; 1024])
+            .0,
+        DecompressResult::BadData
+    );
+    assert_eq!(
+        Decompressor::new()
+            .decompress_streaming(&zero_precode, &mut [0u8; 1024], &mut 0)
+            .0,
+        DecompressResult::BadData
+    );
+
+    // All-zero litlen table.
+    let zero_litlen = build_dynamic_stream(&vec![0u8; 257], &[1u8], |bw| bw.write(0, 64));
+    assert_eq!(
+        Decompressor::new()
+            .decompress(&zero_litlen, &mut [0u8; 1024])
+            .0,
+        DecompressResult::BadData
+    );
+    assert_eq!(
+        Decompressor::new()
+            .decompress_streaming(&zero_litlen, &mut [0u8; 1024], &mut 0)
+            .0,
+        DecompressResult::BadData
+    );
+
+    // Non-empty litlen table without end-of-block symbol (256).
+    let mut litlen_no_eob = vec![0u8; 257];
+    litlen_no_eob[0] = 1;
+    litlen_no_eob[1] = 1;
+    let no_eob = build_dynamic_stream(&litlen_no_eob, &[0u8], |bw| bw.write(0, 64));
+    assert_eq!(
+        Decompressor::new().decompress(&no_eob, &mut [0u8; 1024]).0,
+        DecompressResult::BadData
+    );
+    assert_eq!(
+        Decompressor::new()
+            .decompress_streaming(&no_eob, &mut [0u8; 1024], &mut 0)
+            .0,
+        DecompressResult::BadData
+    );
+
+    // Valid literal-only dynamic block with an empty offset table.
+    let mut litlen_only = vec![0u8; 257];
+    litlen_only[b'A' as usize] = 1;
+    litlen_only[256] = 1;
+    let valid_no_off = build_dynamic_stream(&litlen_only, &[0u8], |bw| {
+        bw.write_huff(0, 1);
+        bw.write_huff(1, 1);
+    });
+    let mut out = [0u8; 16];
+    assert_eq!(
+        Decompressor::new().decompress(&valid_no_off, &mut out),
+        (DecompressResult::Success, valid_no_off.len(), 1)
+    );
+    assert_eq!(out[0], b'A');
+
+    // Empty offset table where a match actually invokes an offset symbol (fast and fallback paths).
+    for pad_bits in [0u32, 256u32] {
+        let mut litlen_match = vec![0u8; 258];
+        litlen_match[b'A' as usize] = 1;
+        litlen_match[256] = 2;
+        litlen_match[257] = 2;
+        let used_empty_off = build_dynamic_stream(&litlen_match, &[0u8], |bw| {
+            bw.write_huff(0, 1);
+            bw.write_huff(0b11, 2);
+            bw.write(0, 1);
+            bw.write_huff(0b10, 2);
+            bw.write(0, pad_bits);
+        });
+        assert_eq!(
+            Decompressor::new()
+                .decompress(&used_empty_off, &mut [0u8; 512])
+                .0,
+            DecompressResult::BadData,
+            "one-shot pad_bits={pad_bits}"
+        );
+        assert_eq!(
+            Decompressor::new()
+                .decompress_streaming(&used_empty_off, &mut [0u8; 512], &mut 0)
+                .0,
+            DecompressResult::BadData,
+            "streaming pad_bits={pad_bits}"
+        );
+    }
+
+    // Reserved offset symbol 30 used in bitstream with insufficient history.
+    let mut litlen_match = vec![0u8; 258];
+    litlen_match[b'A' as usize] = 1;
+    litlen_match[256] = 2;
+    litlen_match[257] = 2;
+    let mut off_reserved = vec![0u8; 31];
+    off_reserved[30] = 1;
+    let used_reserved_off = build_dynamic_stream(&litlen_match, &off_reserved, |bw| {
+        bw.write_huff(0, 1);
+        bw.write_huff(0b11, 2);
+        bw.write(0, 1);
+        bw.write(0, 13);
+        bw.write_huff(0b10, 2);
+        bw.write(0, 256);
+    });
+    assert_eq!(
+        Decompressor::new()
+            .decompress(&used_reserved_off, &mut [0u8; 512])
+            .0,
+        DecompressResult::BadData
+    );
+    assert_eq!(
+        Decompressor::new()
+            .decompress_streaming(&used_reserved_off, &mut [0u8; 512], &mut 0)
+            .0,
+        DecompressResult::BadData
+    );
+}
+
+#[test]
+fn gzip_rejects_truncated_optional_header_fields() {
+    let mut d = Decompressor::new();
+    // FEXTRA with xlen larger than buffer.
+    let mut fextra = vec![0x1f, 0x8b, 8, 0x04, 0, 0, 0, 0, 0, 255];
+    fextra.extend_from_slice(&100u16.to_le_bytes());
+    fextra.extend_from_slice(&[0u8; 10]);
+    assert_eq!(
+        d.decompress_gzip(&fextra, &mut [0u8; 16]).0,
+        DecompressResult::ShortInput
+    );
+
+    // FNAME without NUL terminator.
+    let mut fname = vec![0x1f, 0x8b, 8, 0x08, 0, 0, 0, 0, 0, 255];
+    fname.extend_from_slice(b"unterminated");
+    assert_eq!(
+        d.decompress_gzip(&fname, &mut [0u8; 16]).0,
+        DecompressResult::ShortInput
+    );
+
+    // FCOMMENT without NUL terminator.
+    let mut fcomment = vec![0x1f, 0x8b, 8, 0x10, 0, 0, 0, 0, 0, 255];
+    fcomment.extend_from_slice(b"unterminated");
+    assert_eq!(
+        d.decompress_gzip(&fcomment, &mut [0u8; 16]).0,
+        DecompressResult::ShortInput
+    );
+}
+
+#[test]
+fn exhaustive_match_offsets_1_to_65_all_lengths() {
+    for offset in 1..=65 {
+        for length in 3..=258 {
+            let prefix_len = offset + 32;
+            let mut expected: Vec<u8> = (0..prefix_len).map(|i| (i % 97) as u8).collect();
+            for _ in 0..length {
+                let b = expected[expected.len() - offset];
+                expected.push(b);
+            }
+            let s_fast = static_match_stream(offset, length, prefix_len, 32);
+            let mut out = vec![0u8; expected.len() + 300];
+            let (res, _, n) = Decompressor::new().decompress(&s_fast, &mut out);
+            assert_eq!(
+                res,
+                DecompressResult::Success,
+                "fast offset={offset} len={length}"
+            );
+            assert_eq!(&out[..n], &expected[..], "fast offset={offset} len={length}");
+
+            let mut idx = 0;
+            let (res2, _, n2) =
+                Decompressor::new().decompress_streaming(&s_fast, &mut out, &mut idx);
+            assert_eq!(
+                res2,
+                DecompressResult::Success,
+                "stream offset={offset} len={length}"
+            );
+            assert_eq!(
+                &out[..n2],
+                &expected[..],
+                "stream offset={offset} len={length}"
+            );
+        }
+    }
+}
+

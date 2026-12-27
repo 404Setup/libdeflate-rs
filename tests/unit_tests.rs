@@ -469,3 +469,109 @@ fn test_zlib_compress_bound() {
         );
     }
 }
+
+#[test]
+fn test_empty_input_small_buffers_and_compress_to_size() {
+    use libdeflate::compress::{CompressResult, Compressor as RawCompressor, FlushMode};
+    use std::mem::MaybeUninit;
+
+    for level in 0..=12 {
+        let mut raw = RawCompressor::new(level);
+        let expected_empty = if level == 0 { 5 } else { 2 };
+
+        for out_len in 0..expected_empty {
+            let mut buf = vec![MaybeUninit::uninit(); out_len];
+            let (res, _, _) = raw.compress(&[], &mut buf, FlushMode::Finish);
+            assert_eq!(
+                res,
+                CompressResult::InsufficientSpace,
+                "level={level}, out_len={out_len}"
+            );
+        }
+
+        let mut buf = vec![MaybeUninit::uninit(); expected_empty];
+        let (res, written, _) = raw.compress(&[], &mut buf, FlushMode::Finish);
+        assert_eq!(res, CompressResult::Success, "level={level}");
+        assert_eq!(written, expected_empty, "level={level}");
+        let compressed =
+            unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, written) };
+        let mut decomp = Decompressor::new();
+        assert_eq!(decomp.decompress_deflate(compressed, 0).unwrap(), vec![]);
+        assert_eq!(
+            libdeflater::Decompressor::new()
+                .deflate_decompress(compressed, &mut [])
+                .unwrap(),
+            0
+        );
+
+        let (res_sz, calc_finish) = raw.compress_to_size(&[], true);
+        assert_eq!(res_sz, CompressResult::Success);
+        assert_eq!(calc_finish, expected_empty, "level={level}");
+
+        let (res_sz_none, calc_none) = raw.compress_to_size(&[], false);
+        assert_eq!(res_sz_none, CompressResult::Success);
+        assert_eq!(calc_none, 0, "level={level}");
+
+        let mut api = Compressor::new(level as i32).unwrap();
+        for len in 0..(expected_empty + 6) {
+            let mut zbuf = vec![0u8; len];
+            assert!(
+                api.compress_zlib_into(&[], &mut zbuf).is_err(),
+                "zlib level={level}, len={len}"
+            );
+        }
+        let mut zbuf = vec![0u8; expected_empty + 6];
+        let zlen = api.compress_zlib_into(&[], &mut zbuf).unwrap();
+        assert_eq!(decomp.decompress_zlib(&zbuf[..zlen], 0).unwrap(), vec![]);
+
+        for len in 0..(expected_empty + 18) {
+            let mut gbuf = vec![0u8; len];
+            assert!(
+                api.compress_gzip_into(&[], &mut gbuf).is_err(),
+                "gzip level={level}, len={len}"
+            );
+        }
+        let mut gbuf = vec![0u8; expected_empty + 18];
+        let glen = api.compress_gzip_into(&[], &mut gbuf).unwrap();
+        assert_eq!(decomp.decompress_gzip(&gbuf[..glen], 0).unwrap(), vec![]);
+    }
+}
+
+#[test]
+fn test_crc32_and_adler32_alignments_and_seeds() {
+    let buf: Vec<u8> = (0..6000).map(|i| (i * 37 + 13) as u8).collect();
+    for align in 0..64 {
+        for len in [
+            0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65, 127, 128, 129, 255, 256,
+            257, 300, 383, 384, 511, 512, 513, 1024, 2048, 2049, 4095, 4096, 4097, 5552, 5553,
+        ] {
+            let s = &buf[align..align + len];
+            assert_eq!(
+                crc32(0, s),
+                libdeflater::crc32(s),
+                "crc32 align={align} len={len}"
+            );
+            assert_eq!(
+                adler32(1, s),
+                libdeflater::adler32(s),
+                "adler32 align={align} len={len}"
+            );
+            assert_eq!(
+                adler32(0, s),
+                libdeflate::adler32::adler32_generic(0, s),
+                "adler32 seed=0 align={align} len={len}"
+            );
+            assert_eq!(
+                adler32(0xFFFF_FFFF, s),
+                libdeflate::adler32::adler32_generic(0xFFFF_FFFF, s),
+                "adler32 seed=MAX align={align} len={len}"
+            );
+        }
+    }
+    let ones = vec![0xFFu8; 6000];
+    assert_eq!(
+        adler32(0xFFFF_FFFF, &ones),
+        libdeflate::adler32::adler32_generic(0xFFFF_FFFF, &ones)
+    );
+}
+

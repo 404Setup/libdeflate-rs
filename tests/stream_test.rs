@@ -265,3 +265,44 @@ fn test_streaming_decompressor_resumes_after_output_full() {
         assert_eq!(output, data);
     }
 }
+
+#[test]
+fn test_decoder_sticky_error_after_bad_data() {
+    // Static Huffman block emitting two literals followed by an out-of-bounds match (offset=10, len=3),
+    // padded so the fast loop handles it, plus another variant without padding for the fallback path.
+    let make_bad_stream = |pad: usize| {
+        let mut bits = Vec::new();
+        let write = |bits: &mut Vec<u8>, value: u32, count: u32| {
+            bits.extend((0..count).map(|i| ((value >> i) & 1) as u8));
+        };
+        let write_huff = |bits: &mut Vec<u8>, code: u32, len: u32| {
+            for i in (0..len).rev() {
+                bits.push(((code >> i) & 1) as u8);
+            }
+        };
+        write(&mut bits, 3, 3); // final static block
+        write_huff(&mut bits, 0b00110000 + b'a' as u32, 8);
+        write_huff(&mut bits, 0b00110000 + b'b' as u32, 8);
+        write_huff(&mut bits, 1, 7); // length 3 (sym 257)
+        write_huff(&mut bits, 6, 5); // offset base 9 (slot 6)
+        write(&mut bits, 1, 2); // offset = 10 > 2
+        write_huff(&mut bits, 0, 7); // EOB
+        let mut out: Vec<u8> = bits
+            .chunks(8)
+            .map(|c| c.iter().enumerate().fold(0, |b, (i, &bit)| b | (bit << i)))
+            .collect();
+        out.resize(out.len() + pad, 0);
+        out
+    };
+
+    for pad in [0, 32] {
+        let input = make_bad_stream(pad);
+        let mut decoder = DeflateDecoder::new(input.as_slice());
+        let mut buf = [0u8; 16];
+        let err1 = decoder.read(&mut buf).unwrap_err();
+        assert_eq!(err1.kind(), std::io::ErrorKind::InvalidData, "pad={pad}");
+        let err2 = decoder.read(&mut buf).unwrap_err();
+        assert_eq!(err2.kind(), std::io::ErrorKind::InvalidData, "pad={pad}");
+    }
+}
+
