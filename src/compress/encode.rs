@@ -2,7 +2,7 @@ use super::Compressor;
 use super::bitstream::Bitstream;
 use super::huffman_comp::make_huffman_code;
 use super::matchfinder::MatchFinderTrait;
-use super::seq_writer::{Sequence, write_stored_header};
+use super::seq_writer::{DynamicHeaderPlan, Sequence, write_stored_header};
 use super::tables::{
     LENGTH_EXTRA_BITS_TABLE, MAX_LITLEN_CODEWORD_LEN, MAX_OFFSET_CODEWORD_LEN,
     OFFSET_EXTRA_BITS_TABLE, get_length_slot, get_offset_slot, uncompressed_block_cost,
@@ -41,7 +41,14 @@ impl Compressor {
         let processed = self.decide_greedy_sequences(mf, input, in_idx, lazy_depth);
         self.build_dynamic_huffman_codes();
 
-        let bits = (3 + self.calculate_dynamic_header_size() + self.calculate_block_data_size())
+        let extra_bits = self.calculate_extra_bits();
+        let dynamic_cost = 3
+            + DynamicHeaderPlan::build(&self.litlen_lens, &self.offset_lens).bit_size()
+            + self.calculate_huffman_bits()
+            + extra_bits;
+        let static_cost = 3 + self.calculate_static_huffman_bits() + extra_bits;
+        let bits = dynamic_cost
+            .min(static_cost)
             .min(uncompressed_block_cost(processed));
         (processed, bits)
     }
@@ -53,7 +60,14 @@ impl Compressor {
         in_idx: usize,
     ) -> (usize, usize) {
         let processed = self.run_near_optimal_dp(mf, input, in_idx);
-        let bits = (3 + self.calculate_dynamic_header_size() + self.calculate_block_data_size())
+        let extra_bits = self.calculate_extra_bits();
+        let dynamic_cost = 3
+            + DynamicHeaderPlan::build(&self.litlen_lens, &self.offset_lens).bit_size()
+            + self.calculate_huffman_bits()
+            + extra_bits;
+        let static_cost = 3 + self.calculate_static_huffman_bits() + extra_bits;
+        let bits = dynamic_cost
+            .min(static_cost)
             .min(uncompressed_block_cost(processed));
         (processed, bits)
     }
@@ -75,18 +89,7 @@ impl Compressor {
         );
     }
 
-    fn run_near_optimal_dp<T: MatchFinderTrait>(
-        &mut self,
-        mf: &mut T,
-        input: &[u8],
-        start_pos: usize,
-    ) -> usize {
-        let processed = self.accumulate_greedy_frequencies(mf, input, start_pos);
-        let block_input = &input[start_pos..start_pos + processed];
-
-        self.build_dynamic_huffman_codes();
-        self.update_costs();
-
+    fn run_dp_pass(&mut self, block_input: &[u8], processed: usize) {
         self.dp_costs.clear();
         self.dp_costs.resize(processed + 1, DP_INF_COST);
         self.dp_costs[0] = 0;
@@ -94,12 +97,9 @@ impl Compressor {
         self.dp_path.clear();
         self.dp_path.resize(processed + 1, 0);
 
-        mf.reset();
-        let mut pos = 0;
-        while pos < processed {
+        for pos in 0..processed {
             let cur_cost = self.dp_costs[pos];
             if cur_cost >= DP_INF_COST {
-                pos += 1;
                 continue;
             }
 
@@ -109,27 +109,21 @@ impl Compressor {
                 self.dp_path[pos + 1] = 1_u32;
             }
 
-            mf.find_matches(
-                block_input,
-                pos,
-                self.max_search_depth,
-                self.nice_match_length,
-                &mut self.matches,
-            );
-            for &(len, offset) in &self.matches {
-                let len = len as usize;
-                debug_assert!(pos + len <= processed);
-                let cost = self.get_match_cost(len, offset as usize);
+            let m_start = self.match_offsets[pos] as usize;
+            let m_end = self.match_offsets[pos + 1] as usize;
+            for &packed in &self.match_cache[m_start..m_end] {
+                let len = (packed & 0xFFFF) as usize;
+                // A cached match from inside a greedy match may extend past a block split.
+                if pos + len > processed {
+                    continue;
+                }
+                let offset = (packed >> 16) as usize;
+                let cost = self.get_match_cost(len, offset);
                 if cur_cost + cost < self.dp_costs[pos + len] {
                     self.dp_costs[pos + len] = cur_cost + cost;
-                    self.dp_path[pos + len] = (len as u32) | ((offset as u32) << 16);
+                    self.dp_path[pos + len] = packed;
                 }
             }
-
-            pos += 1;
-        }
-        if start_pos + processed < input.len() {
-            mf.reset();
         }
 
         self.sequences.clear();
@@ -166,6 +160,74 @@ impl Compressor {
             }
         }
         self.sequences.push(Sequence::new(litrunlen, 0, 0, 0));
+    }
+
+    fn run_near_optimal_dp<T: MatchFinderTrait>(
+        &mut self,
+        mf: &mut T,
+        input: &[u8],
+        start_pos: usize,
+    ) -> usize {
+        // Collect all BT matches and pass-1 greedy frequencies in a single pass so
+        // we neither traverse the binary tree twice nor wipe cross-block window history.
+        self.split_stats.reset();
+        self.litlen_freqs.fill(0);
+        self.offset_freqs.fill(0);
+        self.match_cache.clear();
+        self.match_offsets.clear();
+        self.match_offsets.push(0);
+
+        let mut in_idx = start_pos;
+        let mut skip_until = start_pos;
+        while in_idx < input.len() {
+            let block_len = in_idx - start_pos;
+            if in_idx >= skip_until
+                && self
+                    .split_stats
+                    .should_end_block(block_len, input.len() - in_idx)
+            {
+                break;
+            }
+
+            let (best_len, best_offset) = mf.find_matches(
+                input,
+                in_idx,
+                self.max_search_depth,
+                self.nice_match_length,
+                &mut self.matches,
+            );
+            for &(len, offset) in &self.matches {
+                self.match_cache
+                    .push((len as u32) | ((offset as u32) << 16));
+            }
+            self.match_offsets.push(self.match_cache.len() as u32);
+
+            if in_idx >= skip_until {
+                if best_len >= 3 {
+                    let off_slot = get_offset_slot(best_offset);
+                    self.split_stats.observe_match_with_slot(best_len, off_slot);
+                    self.litlen_freqs[257 + get_length_slot(best_len)] += 1;
+                    self.offset_freqs[off_slot] += 1;
+                    skip_until = in_idx + best_len;
+                } else {
+                    let lit = input[in_idx];
+                    self.split_stats.observe_literal(lit);
+                    self.litlen_freqs[lit as usize] += 1;
+                }
+            }
+            in_idx += 1;
+        }
+        self.litlen_freqs[256] += 1;
+
+        let processed = in_idx - start_pos;
+        let block_input = &input[start_pos..start_pos + processed];
+
+        let num_dp_passes = if self.compression_level >= 11 { 2 } else { 1 };
+        for _ in 0..num_dp_passes {
+            self.build_dynamic_huffman_codes();
+            self.update_costs();
+            self.run_dp_pass(block_input, processed);
+        }
 
         self.build_dynamic_huffman_codes();
         processed
@@ -218,7 +280,7 @@ impl Compressor {
         in_idx - start_pos
     }
 
-    fn calculate_block_data_size(&self) -> usize {
+    fn calculate_huffman_bits(&self) -> usize {
         let mut bits = 0;
 
         bits += self
@@ -235,7 +297,36 @@ impl Compressor {
             .map(|(&freq, &len)| (freq as usize) * (len as usize))
             .sum::<usize>();
 
-        bits += self.litlen_freqs[257..286]
+        bits
+    }
+
+    fn calculate_static_huffman_bits(&self) -> usize {
+        let mut bits = 0;
+        bits += self.litlen_freqs[0..144]
+            .iter()
+            .map(|&f| f as usize * 8)
+            .sum::<usize>();
+        bits += self.litlen_freqs[144..256]
+            .iter()
+            .map(|&f| f as usize * 9)
+            .sum::<usize>();
+        bits += self.litlen_freqs[256..280]
+            .iter()
+            .map(|&f| f as usize * 7)
+            .sum::<usize>();
+        bits += self.litlen_freqs[280..288]
+            .iter()
+            .map(|&f| f as usize * 8)
+            .sum::<usize>();
+        bits += self.offset_freqs[0..30]
+            .iter()
+            .map(|&f| f as usize * 5)
+            .sum::<usize>();
+        bits
+    }
+
+    fn calculate_extra_bits(&self) -> usize {
+        let mut bits = self.litlen_freqs[257..286]
             .iter()
             .zip(LENGTH_EXTRA_BITS_TABLE.iter())
             .map(|(&freq, &extra)| (freq as usize) * (extra as usize))
@@ -248,6 +339,10 @@ impl Compressor {
             .sum::<usize>();
 
         bits
+    }
+
+    fn calculate_block_data_size(&self) -> usize {
+        self.calculate_huffman_bits() + self.calculate_extra_bits()
     }
 
     fn decide_greedy_sequences<T: MatchFinderTrait>(
@@ -374,13 +469,52 @@ impl Compressor {
         input: &[u8],
         start_pos: usize,
         bs: &mut Bitstream,
+        plan: &DynamicHeaderPlan,
         is_final: bool,
     ) -> bool {
         bs.write_bits(u32::from(is_final), 1)
             && bs.write_bits(2, 2)
-            && self.write_dynamic_huffman_header_impl(bs)
+            && self.write_dynamic_huffman_header_with_plan(bs, plan)
             && self.write_sequences_to_bitstream(bs, input, start_pos)
             && self.write_sym(bs, 256)
+    }
+
+    fn write_static_block_with_sequences(
+        &mut self,
+        input: &[u8],
+        start_pos: usize,
+        bs: &mut Bitstream,
+        is_final: bool,
+    ) -> bool {
+        self.load_static_huffman_codes();
+        bs.write_bits(u32::from(is_final), 1)
+            && bs.write_bits(1, 2)
+            && self.write_sequences_to_bitstream(bs, input, start_pos)
+            && self.write_sym(bs, 256)
+    }
+
+    fn write_best_block_with_sequences(
+        &mut self,
+        input: &[u8],
+        start_pos: usize,
+        processed: usize,
+        bs: &mut Bitstream,
+        is_final: bool,
+    ) -> bool {
+        let header_plan = DynamicHeaderPlan::build(&self.litlen_lens, &self.offset_lens);
+        let extra_bits = self.calculate_extra_bits();
+        let dynamic_cost = 3 + header_plan.bit_size() + self.calculate_huffman_bits() + extra_bits;
+        let static_cost = 3 + self.calculate_static_huffman_bits() + extra_bits;
+        let uncompressed_cost = uncompressed_block_cost(processed);
+
+        if uncompressed_cost < dynamic_cost && uncompressed_cost < static_cost {
+            self.write_uncompressed_block_impl(input, start_pos, processed, bs, is_final)
+        } else if static_cost < dynamic_cost {
+            self.write_static_block_with_sequences(input, start_pos, bs, is_final)
+        } else {
+            self.update_huffman_tables();
+            self.write_dynamic_block_with_sequences(input, start_pos, bs, &header_plan, is_final)
+        }
     }
 
     fn write_uncompressed_block_impl(
@@ -478,27 +612,17 @@ impl Compressor {
             let processed = self.decide_greedy_sequences(mf, input, start_pos, lazy_depth);
             let is_final = (start_pos + processed >= input.len()) && final_block;
             self.build_dynamic_huffman_codes();
-            self.update_huffman_tables();
-
-            let dynamic_cost =
-                self.calculate_dynamic_header_size() + self.calculate_block_data_size() + 3;
-            let uncompressed_cost = uncompressed_block_cost(processed);
-
-            if dynamic_cost > uncompressed_cost {
-                if !self.write_uncompressed_block_impl(input, start_pos, processed, bs, is_final) {
-                    return 0;
-                }
-            } else if !self.write_dynamic_block_with_sequences(input, start_pos, bs, is_final) {
+            if !self.write_best_block_with_sequences(input, start_pos, processed, bs, is_final) {
                 return 0;
             }
             return processed;
         }
 
-        self.load_static_huffman_codes();
         self.sequences.clear();
         let mut litrunlen = 0;
         let mut in_idx = start_pos;
         let mut static_bits = 3 + 7; // header + EOF
+        let mut misses: usize = 0;
         self.split_stats.reset();
 
         if input.len() <= 65536 {
@@ -506,6 +630,7 @@ impl Compressor {
                 let (len, offset) =
                     mf.find_match(input, in_idx, self.max_search_depth, self.nice_match_length);
                 if len >= 3 {
+                    misses = 0;
                     let off_slot = get_offset_slot(offset);
                     let len_slot = get_length_slot(len);
                     static_bits += if len_slot < 24 { 7 } else { 8 }
@@ -528,9 +653,13 @@ impl Compressor {
                     );
                     in_idx += len;
                 } else {
-                    static_bits += if input[in_idx] <= 143 { 8 } else { 9 };
-                    litrunlen += 1;
-                    in_idx += 1;
+                    let step = (1 + (misses >> 6)).min(16).min(input.len() - in_idx);
+                    misses += step;
+                    for &lit in &input[in_idx..in_idx + step] {
+                        static_bits += if lit <= 143 { 8 } else { 9 };
+                    }
+                    litrunlen += step as u32;
+                    in_idx += step;
                 }
             }
         } else {
@@ -545,6 +674,7 @@ impl Compressor {
                 let (len, offset) =
                     mf.find_match(input, in_idx, self.max_search_depth, self.nice_match_length);
                 if len >= 3 {
+                    misses = 0;
                     let off_slot = get_offset_slot(offset);
                     let len_slot = get_length_slot(len);
                     static_bits += if len_slot < 24 { 7 } else { 8 }
@@ -568,11 +698,14 @@ impl Compressor {
                     );
                     in_idx += len;
                 } else {
-                    let lit = input[in_idx];
-                    static_bits += if lit <= 143 { 8 } else { 9 };
-                    self.split_stats.observe_literal(lit);
-                    litrunlen += 1;
-                    in_idx += 1;
+                    let step = (1 + (misses >> 6)).min(16).min(input.len() - in_idx);
+                    misses += step;
+                    for &lit in &input[in_idx..in_idx + step] {
+                        static_bits += if lit <= 143 { 8 } else { 9 };
+                        self.split_stats.observe_literal(lit);
+                    }
+                    litrunlen += step as u32;
+                    in_idx += step;
                 }
             }
         }
@@ -588,6 +721,7 @@ impl Compressor {
             }
             return processed;
         }
+        self.load_static_huffman_codes();
         if !bs.write_bits(u32::from(is_final), 1)
             || !bs.write_bits(1, 2)
             || !self.write_sequences_to_bitstream(bs, input, start_pos)
@@ -608,17 +742,7 @@ impl Compressor {
     ) -> usize {
         let processed = self.run_near_optimal_dp(mf, input, start_pos);
         let is_final = (start_pos + processed >= input.len()) && final_block;
-        self.update_huffman_tables();
-
-        let dynamic_cost =
-            self.calculate_dynamic_header_size() + self.calculate_block_data_size() + 3;
-        let uncompressed_cost = uncompressed_block_cost(processed);
-
-        if dynamic_cost > uncompressed_cost {
-            if !self.write_uncompressed_block_impl(input, start_pos, processed, bs, is_final) {
-                return 0;
-            }
-        } else if !self.write_dynamic_block_with_sequences(input, start_pos, bs, is_final) {
+        if !self.write_best_block_with_sequences(input, start_pos, processed, bs, is_final) {
             return 0;
         }
         processed

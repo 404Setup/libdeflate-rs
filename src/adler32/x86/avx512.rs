@@ -4,7 +4,7 @@ use core::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
-use super::{BLOCK_SIZE, hsum_epi32_avx2};
+use super::{AVX_BLOCK_SIZE, hsum_epi32_avx2};
 use crate::adler32::reduce_mod_65521;
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
@@ -38,7 +38,7 @@ pub unsafe fn adler32_x86_avx512_vnni(adler: u32, p: &[u8]) -> u32 {
     let v_zero = _mm512_setzero_si512();
 
     while data.len() >= 64 {
-        let n = std::cmp::min(data.len(), BLOCK_SIZE) & !63;
+        let n = std::cmp::min(data.len(), AVX_BLOCK_SIZE) & !63;
         s2 = reduce_mod_65521(s2 + s1 * n as u32);
 
         let mut v_s1 = _mm512_setzero_si512();

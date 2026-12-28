@@ -63,7 +63,7 @@ impl MatchFinder {
         let src = data.as_ptr().add(pos);
         let (src_val, src_val_4) = if safe_to_read_u32 {
             let v4 = (src as *const u32).read_unaligned();
-            (v4 & 0xFFFFFF, v4)
+            (u32::from_le(v4) & 0xFFFFFF, v4)
         } else {
             let v3 = (src.read() as u32)
                 | ((src.add(1).read() as u32) << 8)
@@ -99,16 +99,13 @@ impl MatchFinder {
         let mut depth = 0;
         let mut cur_pos_i32 = cur_pos;
         let max_len = min(DEFLATE_MAX_MATCH_LEN, data.len() - pos);
+        let min_valid_pos = self
+            .base_offset
+            .max(abs_pos.saturating_sub(DEFLATE_MAX_MATCH_OFFSET)) as i32;
 
-        while cur_pos_i32 != -1 && depth < max_depth {
+        while cur_pos_i32 >= min_valid_pos && depth < max_depth {
             let p_abs = cur_pos_i32 as usize;
-            if p_abs < self.base_offset || p_abs > abs_pos {
-                break;
-            }
             let offset = abs_pos - p_abs;
-            if offset > DEFLATE_MAX_MATCH_OFFSET || offset == 0 {
-                break;
-            }
 
             let p_rel = p_abs - self.base_offset;
             let match_ptr = data.as_ptr().add(p_rel);
@@ -117,7 +114,12 @@ impl MatchFinder {
                 break;
             }
 
-            let match_ok = best_len < 3 || *match_ptr.add(best_len) == *src.add(best_len);
+            let match_ok = if best_len >= 4 {
+                (match_ptr.add(best_len - 3) as *const u32).read_unaligned()
+                    == (src.add(best_len - 3) as *const u32).read_unaligned()
+            } else {
+                best_len < 3 || *match_ptr.add(best_len) == *src.add(best_len)
+            };
             if match_ok {
                 if safe_to_read_u32 {
                     let match_val_4 = (match_ptr as *const u32).read_unaligned();
@@ -132,14 +134,14 @@ impl MatchFinder {
                                 break;
                             }
                         }
-                    } else if best_len < 3 && (match_val_4 & 0xFFFFFF) == src_val {
+                    } else if best_len < 3 && (u32::from_le(match_val_4) & 0xFFFFFF) == src_val {
                         best_len = 3;
                         best_offset = offset;
                         on_match(3, offset);
                     }
                 } else {
                     let match_val = if p_rel + 4 <= data.len() {
-                        (match_ptr as *const u32).read_unaligned() & 0xFFFFFF
+                        u32::from_le((match_ptr as *const u32).read_unaligned()) & 0xFFFFFF
                     } else {
                         (match_ptr.read() as u32)
                             | ((match_ptr.add(1).read() as u32) << 8)
@@ -162,7 +164,7 @@ impl MatchFinder {
             let prev_offset_val = *self
                 .prev_tab
                 .get_unchecked(p_abs & (MATCHFINDER_WINDOW_SIZE - 1));
-            if prev_offset_val == 0 {
+            if prev_offset_val == 0 || prev_offset_val as i32 > cur_pos_i32 {
                 break;
             }
             cur_pos_i32 -= prev_offset_val as i32;
@@ -211,7 +213,7 @@ impl MatchFinder {
         unsafe {
             let src = data.as_ptr().add(pos);
             let src_val = if pos + 4 <= data.len() {
-                (src as *const u32).read_unaligned() & 0xFFFFFF
+                u32::from_le((src as *const u32).read_unaligned()) & 0xFFFFFF
             } else {
                 (src.read() as u32)
                     | ((src.add(1).read() as u32) << 8)
@@ -257,7 +259,7 @@ impl MatchFinder {
             let mut abs_pos = self.base_offset + pos;
 
             while ptr < end_ptr {
-                let src_val = (ptr as *const u32).read_unaligned() & 0xFFFFFF;
+                let src_val = u32::from_le((ptr as *const u32).read_unaligned()) & 0xFFFFFF;
                 let h = (src_val.wrapping_mul(0x1E35A7BD)) >> (32 - MATCHFINDER_HASH_ORDER);
                 let h_idx = h as usize;
 

@@ -52,6 +52,17 @@ pub unsafe fn crc32_x86_pclmulqdq(crc: u32, p: &[u8]) -> u32 {
 
     let mut x0 = _mm_cvtsi32_si128(crc as i32);
 
+    if len > 65536 {
+        let align = (data.as_ptr() as usize) & 15;
+        if align != 0 {
+            let prefix = 16 - align;
+            let aligned_crc = crate::crc32::crc32_slice8(crc, &data[..prefix]);
+            data = &data[prefix..];
+            len -= prefix;
+            x0 = _mm_cvtsi32_si128(aligned_crc as i32);
+        }
+    }
+
     if len >= 64 {
         let mults_512b = _mm_set_epi64x(CRC32_X479_MODG as i64, CRC32_X543_MODG as i64);
         let v0 = _mm_loadu_si128(data.as_ptr() as *const __m128i);
@@ -78,15 +89,16 @@ pub unsafe fn crc32_x86_pclmulqdq(crc: u32, p: &[u8]) -> u32 {
 
             if len >= 128 {
                 let mults_1024b = _mm_set_epi64x(CRC32_X991_MODG as i64, CRC32_X1055_MODG as i64);
+                let mut ptr = data.as_ptr();
                 while len >= 128 {
-                    let v0 = _mm_loadu_si128(data.as_ptr() as *const __m128i);
-                    let v1 = _mm_loadu_si128(data.as_ptr().add(16) as *const __m128i);
-                    let v2 = _mm_loadu_si128(data.as_ptr().add(32) as *const __m128i);
-                    let v3 = _mm_loadu_si128(data.as_ptr().add(48) as *const __m128i);
-                    let v4 = _mm_loadu_si128(data.as_ptr().add(64) as *const __m128i);
-                    let v5 = _mm_loadu_si128(data.as_ptr().add(80) as *const __m128i);
-                    let v6 = _mm_loadu_si128(data.as_ptr().add(96) as *const __m128i);
-                    let v7 = _mm_loadu_si128(data.as_ptr().add(112) as *const __m128i);
+                    let v0 = _mm_loadu_si128(ptr as *const __m128i);
+                    let v1 = _mm_loadu_si128(ptr.add(16) as *const __m128i);
+                    let v2 = _mm_loadu_si128(ptr.add(32) as *const __m128i);
+                    let v3 = _mm_loadu_si128(ptr.add(48) as *const __m128i);
+                    let v4 = _mm_loadu_si128(ptr.add(64) as *const __m128i);
+                    let v5 = _mm_loadu_si128(ptr.add(80) as *const __m128i);
+                    let v6 = _mm_loadu_si128(ptr.add(96) as *const __m128i);
+                    let v7 = _mm_loadu_si128(ptr.add(112) as *const __m128i);
 
                     x0 = fold_vec128(x0, v0, mults_1024b);
                     x1 = fold_vec128(x1, v1, mults_1024b);
@@ -97,9 +109,11 @@ pub unsafe fn crc32_x86_pclmulqdq(crc: u32, p: &[u8]) -> u32 {
                     x6 = fold_vec128(x6, v6, mults_1024b);
                     x7 = fold_vec128(x7, v7, mults_1024b);
 
-                    data = &data[128..];
+                    ptr = ptr.add(128);
                     len -= 128;
                 }
+                let consumed = ptr.offset_from(data.as_ptr()) as usize;
+                data = &data[consumed..];
             }
 
             x0 = fold_vec128(x0, x4, mults_512b);

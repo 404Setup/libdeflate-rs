@@ -6,7 +6,7 @@ use crate::crc32_tables::*;
 
 #[inline(always)]
 unsafe fn fold_vec256(dst: __m256i, src: __m256i, mults: __m256i) -> __m256i {
-    #[cfg(target_feature = "avx512f")]
+    #[cfg(all(target_feature = "avx512f", target_feature = "avx512vl"))]
     {
         _mm256_ternarylogic_epi32(
             _mm256_clmulepi64_epi128(dst, mults, 0x00),
@@ -15,7 +15,7 @@ unsafe fn fold_vec256(dst: __m256i, src: __m256i, mults: __m256i) -> __m256i {
             0x96,
         )
     }
-    #[cfg(not(target_feature = "avx512f"))]
+    #[cfg(not(all(target_feature = "avx512f", target_feature = "avx512vl")))]
     {
         _mm256_xor_si256(
             _mm256_xor_si256(src, _mm256_clmulepi64_epi128(dst, mults, 0x00)),

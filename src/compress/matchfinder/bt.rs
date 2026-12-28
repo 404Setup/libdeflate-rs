@@ -75,7 +75,7 @@ impl Default for BtMatchFinder {
 impl BtMatchFinder {
     pub fn new() -> Self {
         Self {
-            hash3_tab: vec![[-1; 2]; 1 << 16],
+            hash3_tab: vec![[-1; 2]; 1 << 15],
             hash4_tab: vec![-1; 1 << 16],
             child_tab: vec![[0; 2]; MATCHFINDER_WINDOW_SIZE],
             base_offset: 0,
@@ -115,7 +115,7 @@ impl BtMatchFinder {
 
         let src = data.as_ptr().add(pos);
         let val = src.cast::<u32>().read_unaligned();
-        let h3 = ((val.to_le() & 0xFFFFFF).wrapping_mul(0x1E35A7BD) >> 16) as usize;
+        let h3 = ((val.to_le() & 0xFFFFFF).wrapping_mul(0x1E35A7BD) >> 17) as usize;
         let h4 = (val.wrapping_mul(0x1E35A7BD) >> 16) as usize;
 
         let abs_pos = self.base_offset + pos;
@@ -124,9 +124,11 @@ impl BtMatchFinder {
         let cur_node_3_2 = (*self.hash3_tab.get_unchecked(h3))[1];
         (*self.hash3_tab.get_unchecked_mut(h3))[1] = cur_node_3;
 
-        let cutoff = (abs_pos as i32).wrapping_sub(MATCHFINDER_WINDOW_SIZE as i32);
+        let min_valid_pos = self
+            .base_offset
+            .max(abs_pos.saturating_sub(MATCHFINDER_WINDOW_SIZE - 1)) as i32;
 
-        if cur_node_3 != -1 && cur_node_3 > cutoff && (cur_node_3 as usize) >= self.base_offset {
+        if cur_node_3 >= min_valid_pos {
             let p_abs = cur_node_3 as usize;
             let match_ptr = data.as_ptr().add(p_abs - self.base_offset);
             if *match_ptr == *src
@@ -134,10 +136,7 @@ impl BtMatchFinder {
                 && *match_ptr.add(2) == *src.add(2)
             {
                 visitor.on_hash3_match(3, abs_pos - p_abs);
-            } else if cur_node_3_2 != -1
-                && cur_node_3_2 > cutoff
-                && (cur_node_3_2 as usize) >= self.base_offset
-            {
+            } else if cur_node_3_2 >= min_valid_pos {
                 let p2_abs = cur_node_3_2 as usize;
                 let match_ptr_2 = data.as_ptr().add(p2_abs - self.base_offset);
                 if *match_ptr_2 == *src
@@ -153,7 +152,7 @@ impl BtMatchFinder {
         *self.hash4_tab.get_unchecked_mut(h4) = abs_pos as i32;
 
         let child_idx = abs_pos & (MATCHFINDER_WINDOW_SIZE - 1);
-        if cur_node == -1 || cur_node <= cutoff || (cur_node as usize) < self.base_offset {
+        if cur_node < min_valid_pos {
             *self.child_tab.get_unchecked_mut(child_idx) = [-1, -1];
             return visitor;
         }
@@ -194,7 +193,7 @@ impl BtMatchFinder {
                 cur_node = (*self.child_tab.get_unchecked(p_child_idx))[0];
             }
 
-            if cur_node == -1 || cur_node <= cutoff || (cur_node as usize) < self.base_offset {
+            if cur_node < min_valid_pos {
                 (*self.child_tab.get_unchecked_mut(pending_lt_node))[pending_lt_child] = -1;
                 (*self.child_tab.get_unchecked_mut(pending_gt_node))[pending_gt_child] = -1;
                 return visitor;

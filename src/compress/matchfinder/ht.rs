@@ -49,7 +49,7 @@ impl HtMatchFinder {
         unsafe {
             let src = data.as_ptr().add(pos);
             let src_val = if safe_to_read_u32 {
-                (src as *const u32).read_unaligned() & 0xFFFFFF
+                u32::from_le((src as *const u32).read_unaligned()) & 0xFFFFFF
             } else {
                 (src.read() as u32)
                     | ((src.add(1).read() as u32) << 8)
@@ -79,7 +79,7 @@ impl HtMatchFinder {
             let match_ptr = data.as_ptr().add(p_rel);
 
             let match_val = if safe_to_read_u32 || p_rel + 4 <= data.len() {
-                (match_ptr as *const u32).read_unaligned() & 0xFFFFFF
+                u32::from_le((match_ptr as *const u32).read_unaligned()) & 0xFFFFFF
             } else {
                 (match_ptr.read() as u32)
                     | ((match_ptr.add(1).read() as u32) << 8)
@@ -104,7 +104,7 @@ impl HtMatchFinder {
         unsafe {
             let src = data.as_ptr().add(pos);
             let src_val = if pos + 4 <= data.len() {
-                (src as *const u32).read_unaligned() & 0xFFFFFF
+                u32::from_le((src as *const u32).read_unaligned()) & 0xFFFFFF
             } else {
                 (src.read() as u32)
                     | ((src.add(1).read() as u32) << 8)

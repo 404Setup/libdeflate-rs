@@ -33,7 +33,7 @@ impl Sequence {
     }
 }
 
-struct DynamicHeaderPlan {
+pub(super) struct DynamicHeaderPlan {
     num_litlen_syms: usize,
     num_offset_syms: usize,
     num_precode_syms: usize,
@@ -45,7 +45,7 @@ struct DynamicHeaderPlan {
 }
 
 impl DynamicHeaderPlan {
-    fn build(
+    pub(super) fn build(
         litlen_lens: &[u8; DEFLATE_NUM_LITLEN_SYMS],
         offset_lens: &[u8; DEFLATE_NUM_OFFSET_SYMS],
     ) -> Self {
@@ -140,7 +140,7 @@ impl DynamicHeaderPlan {
         }
     }
 
-    fn bit_size(&self) -> usize {
+    pub(super) fn bit_size(&self) -> usize {
         let mut bits = 5 + 5 + 4 + self.num_precode_syms * 3;
         for (sym, &freq) in self.precode_freqs.iter().enumerate() {
             if freq > 0 {
@@ -157,8 +157,10 @@ impl DynamicHeaderPlan {
     }
 }
 
+/// Branchless 64-bit bit flush requiring `*bitcount < 8`, `len <= 56`,
+/// and at least 8 writable bytes at `out_ptr.add(*out_idx)`.
 #[inline(always)]
-unsafe fn flush_bits_64(
+unsafe fn flush_bits_branchless(
     out_ptr: *mut u8,
     out_idx: &mut usize,
     bitbuf: &mut u64,
@@ -166,51 +168,14 @@ unsafe fn flush_bits_64(
     code: u64,
     len: u32,
 ) {
-    debug_assert!(*bitcount < 32);
+    debug_assert!(*bitcount < 8);
     debug_assert!(len <= 56);
-    let new_bitcount = *bitcount + len;
-    if new_bitcount >= 64 {
-        let low = *bitbuf | (code << *bitcount);
-        let high = code >> (64 - *bitcount);
-        std::ptr::write_unaligned(out_ptr.add(*out_idx) as *mut u64, low.to_le());
-        *out_idx += 8;
-        *bitbuf = high;
-        *bitcount = new_bitcount - 64;
-    } else {
-        *bitbuf |= code << *bitcount;
-        if new_bitcount >= 32 {
-            std::ptr::write_unaligned(out_ptr.add(*out_idx) as *mut u32, (*bitbuf as u32).to_le());
-            *out_idx += 4;
-            *bitbuf >>= 32;
-            *bitcount = new_bitcount - 32;
-        } else {
-            *bitcount = new_bitcount;
-        }
-    }
-}
-
-#[inline(always)]
-unsafe fn flush_bits_32(
-    out_ptr: *mut u8,
-    out_idx: &mut usize,
-    bitbuf: &mut u64,
-    bitcount: &mut u32,
-    code: u64,
-    len: u32,
-) {
-    debug_assert!(*bitcount < 32);
-    debug_assert!(len <= 28);
-    let new_bitcount = *bitcount + len;
-    if new_bitcount >= 32 {
-        let buf = *bitbuf | (code << *bitcount);
-        std::ptr::write_unaligned(out_ptr.add(*out_idx) as *mut u32, (buf as u32).to_le());
-        *out_idx += 4;
-        *bitbuf = buf >> 32;
-        *bitcount = new_bitcount - 32;
-    } else {
-        *bitbuf |= code << *bitcount;
-        *bitcount = new_bitcount;
-    }
+    let buf = *bitbuf | (code << *bitcount);
+    let new_count = *bitcount + len;
+    std::ptr::write_unaligned(out_ptr.add(*out_idx) as *mut u64, buf.to_le());
+    *out_idx += (new_count >> 3) as usize;
+    *bitbuf = buf >> (new_count & !7);
+    *bitcount = new_count & 7;
 }
 
 #[inline(always)]
@@ -229,12 +194,16 @@ pub(super) fn write_stored_header(bs: &mut Bitstream, len: u16) -> bool {
 }
 
 impl Compressor {
+    #[allow(dead_code)]
     pub(super) fn calculate_dynamic_header_size(&self) -> usize {
         DynamicHeaderPlan::build(&self.litlen_lens, &self.offset_lens).bit_size()
     }
 
-    pub(super) fn write_dynamic_huffman_header_impl(&self, bs: &mut Bitstream) -> bool {
-        let plan = DynamicHeaderPlan::build(&self.litlen_lens, &self.offset_lens);
+    pub(super) fn write_dynamic_huffman_header_with_plan(
+        &self,
+        bs: &mut Bitstream,
+        plan: &DynamicHeaderPlan,
+    ) -> bool {
         if !bs.write_bits((plan.num_litlen_syms - 257) as u32, 5)
             || !bs.write_bits((plan.num_offset_syms - 1) as u32, 5)
             || !bs.write_bits((plan.num_precode_syms - 4) as u32, 4)
@@ -263,6 +232,12 @@ impl Compressor {
             }
         }
         true
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn write_dynamic_huffman_header_impl(&self, bs: &mut Bitstream) -> bool {
+        let plan = DynamicHeaderPlan::build(&self.litlen_lens, &self.offset_lens);
+        self.write_dynamic_huffman_header_with_plan(bs, &plan)
     }
 
     #[inline(always)]
@@ -321,6 +296,16 @@ impl Compressor {
         let out_len = bs.output.len();
         let in_ptr = input.as_ptr();
 
+        // Drain whole bytes once so fast-path writes always start with bitcount < 8.
+        while bitcount >= 8 && out_idx < out_len {
+            unsafe {
+                bs.output.get_unchecked_mut(out_idx).write(bitbuf as u8);
+            }
+            out_idx += 1;
+            bitbuf >>= 8;
+            bitcount -= 8;
+        }
+
         for seq in &self.sequences {
             let mut lit_remain = seq.litrunlen as usize;
             if lit_remain > 0 {
@@ -336,7 +321,14 @@ impl Compressor {
                                 *in_ptr.add(in_pos + 2),
                                 *in_ptr.add(in_pos + 3),
                             );
-                            flush_bits_64(out_ptr, &mut out_idx, &mut bitbuf, &mut bitcount, code, len);
+                            flush_bits_branchless(
+                                out_ptr,
+                                &mut out_idx,
+                                &mut bitbuf,
+                                &mut bitcount,
+                                code,
+                                len,
+                            );
                         }
                         in_pos += 4;
                         lit_remain -= 4;
@@ -345,7 +337,14 @@ impl Compressor {
                         unsafe {
                             let (code, len) = self
                                 .get_literals_2_code(*in_ptr.add(in_pos), *in_ptr.add(in_pos + 1));
-                            flush_bits_32(out_ptr, &mut out_idx, &mut bitbuf, &mut bitcount, code, len);
+                            flush_bits_branchless(
+                                out_ptr,
+                                &mut out_idx,
+                                &mut bitbuf,
+                                &mut bitcount,
+                                code,
+                                len,
+                            );
                         }
                         in_pos += 2;
                         lit_remain -= 2;
@@ -353,7 +352,14 @@ impl Compressor {
                     if lit_remain > 0 {
                         unsafe {
                             let (code, len) = self.get_literal_code(*in_ptr.add(in_pos));
-                            flush_bits_32(out_ptr, &mut out_idx, &mut bitbuf, &mut bitcount, code, len);
+                            flush_bits_branchless(
+                                out_ptr,
+                                &mut out_idx,
+                                &mut bitbuf,
+                                &mut bitcount,
+                                code,
+                                len,
+                            );
                         }
                         in_pos += 1;
                     }
@@ -367,7 +373,14 @@ impl Compressor {
                                 *in_ptr.add(in_pos + 2),
                                 *in_ptr.add(in_pos + 3),
                             );
-                            flush_bits_64(out_ptr, &mut out_idx, &mut bitbuf, &mut bitcount, code, len);
+                            flush_bits_branchless(
+                                out_ptr,
+                                &mut out_idx,
+                                &mut bitbuf,
+                                &mut bitcount,
+                                code,
+                                len,
+                            );
                         }
                         in_pos += 4;
                         lit_remain -= 4;
@@ -376,7 +389,14 @@ impl Compressor {
                         unsafe {
                             let (code, len) = self
                                 .get_literals_2_code(*in_ptr.add(in_pos), *in_ptr.add(in_pos + 1));
-                            flush_bits_32(out_ptr, &mut out_idx, &mut bitbuf, &mut bitcount, code, len);
+                            flush_bits_branchless(
+                                out_ptr,
+                                &mut out_idx,
+                                &mut bitbuf,
+                                &mut bitcount,
+                                code,
+                                len,
+                            );
                         }
                         in_pos += 2;
                         lit_remain -= 2;
@@ -384,7 +404,14 @@ impl Compressor {
                     while lit_remain > 0 && out_len.saturating_sub(out_idx) >= 8 {
                         unsafe {
                             let (code, len) = self.get_literal_code(*in_ptr.add(in_pos));
-                            flush_bits_32(out_ptr, &mut out_idx, &mut bitbuf, &mut bitcount, code, len);
+                            flush_bits_branchless(
+                                out_ptr,
+                                &mut out_idx,
+                                &mut bitbuf,
+                                &mut bitcount,
+                                code,
+                                len,
+                            );
                         }
                         in_pos += 1;
                         lit_remain -= 1;
@@ -428,7 +455,7 @@ impl Compressor {
                         // Max combined length is (14 + 5) + (15 + 13) = 47 <= 56 bits.
                         let combined_code = (len_val as u64) | ((off_val as u64) << len_len);
                         let combined_len = len_len + off_len_total;
-                        flush_bits_64(
+                        flush_bits_branchless(
                             out_ptr,
                             &mut out_idx,
                             &mut bitbuf,

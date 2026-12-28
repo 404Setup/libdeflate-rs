@@ -339,8 +339,8 @@ pub const LITLEN_DECODE_RESULTS: [u32; DEFLATE_NUM_LITLEN_SYMS] = [
     entry_len!(195, 5),
     entry_len!(227, 5),
     entry_len!(258, 0),
-    entry_len!(258, 0),
-    entry_len!(258, 0),
+    HUFFDEC_EXCEPTIONAL,
+    HUFFDEC_EXCEPTIONAL,
 ];
 
 pub const OFFSET_DECODE_RESULTS: [u32; DEFLATE_NUM_OFFSET_SYMS] = [
@@ -374,6 +374,6 @@ pub const OFFSET_DECODE_RESULTS: [u32; DEFLATE_NUM_OFFSET_SYMS] = [
     entry_dist!(12289, 12),
     entry_dist!(16385, 13),
     entry_dist!(24577, 13),
-    entry_dist!(24577, 13),
-    entry_dist!(24577, 13),
+    HUFFDEC_EXCEPTIONAL,
+    HUFFDEC_EXCEPTIONAL,
 ];

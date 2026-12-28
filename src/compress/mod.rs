@@ -44,6 +44,25 @@ pub enum FlushMode {
     Finish,
 }
 
+pub(crate) const PARALLEL_CHUNK_SIZE: usize = 256 * 1024;
+pub(crate) const PARALLEL_THRESHOLD: usize = 384 * 1024;
+
+struct PooledWorker<'a> {
+    pool: &'a std::sync::Mutex<Vec<(Compressor, Vec<u8>)>>,
+    worker: Option<(Compressor, Vec<u8>)>,
+}
+
+impl Drop for PooledWorker<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking()
+            && let Some(w) = self.worker.take()
+            && let Ok(mut guard) = self.pool.lock()
+        {
+            guard.push(w);
+        }
+    }
+}
+
 pub struct Compressor {
     pub compression_level: usize,
     pub max_search_depth: usize,
@@ -70,6 +89,9 @@ pub struct Compressor {
     split_stats: BlockSplitStats,
     matches: Vec<(u16, u16)>,
     path_nodes: Vec<(u16, u16)>,
+    match_cache: Vec<u32>,
+    match_offsets: Vec<u32>,
+    worker_pool: std::sync::Mutex<Vec<(Compressor, Vec<u8>)>>,
 }
 
 impl Compressor {
@@ -104,6 +126,9 @@ impl Compressor {
             split_stats: BlockSplitStats::new(),
             matches: Vec::new(),
             path_nodes: Vec::new(),
+            match_cache: Vec::new(),
+            match_offsets: Vec::new(),
+            worker_pool: std::sync::Mutex::new(Vec::new()),
         };
         c.init_params();
         c
@@ -249,17 +274,30 @@ impl Compressor {
             return self.compress_uncompressed(input, output, flush_mode);
         }
 
-        if input.len() > 256 * 1024 {
-            let chunk_size = 256 * 1024;
+        if input.len() >= PARALLEL_THRESHOLD {
+            let chunk_size = PARALLEL_CHUNK_SIZE;
             let num_chunks = input.len().div_ceil(chunk_size);
             let chunk_bound = Self::deflate_compress_bound(chunk_size);
+            let level = self.compression_level;
+            let pool = &self.worker_pool;
 
             let compressed_chunks_res: Vec<io::Result<(Vec<u8>, u32)>> = input
                 .par_chunks(chunk_size)
                 .enumerate()
                 .map_init(
-                    || (Compressor::new(self.compression_level), Vec::new()),
-                    |(compressor, buf), (i, chunk)| {
+                    || {
+                        let w = pool
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.pop())
+                            .unwrap_or_else(|| (Compressor::new(level), Vec::new()));
+                        PooledWorker {
+                            pool,
+                            worker: Some(w),
+                        }
+                    },
+                    |pooled, (i, chunk)| {
+                        let (compressor, buf) = pooled.worker.as_mut().unwrap();
                         let is_last = i == num_chunks - 1;
                         let mode = if is_last { flush_mode } else { FlushMode::Sync };
 
@@ -484,15 +522,33 @@ impl Compressor {
         }
 
         let out_len = output.len();
-        let (res, deflate_size, _) = self.compress(
-            input,
-            &mut output[2..out_len - ZLIB_FOOTER_SIZE],
-            FlushMode::Finish,
-        );
+        let ((res, deflate_size, _), adler) = if input.len() >= PARALLEL_CHUNK_SIZE {
+            rayon::join(
+                || {
+                    self.compress(
+                        input,
+                        &mut output[2..out_len - ZLIB_FOOTER_SIZE],
+                        FlushMode::Finish,
+                    )
+                },
+                || crate::adler32::adler32(1, input),
+            )
+        } else {
+            let r = self.compress(
+                input,
+                &mut output[2..out_len - ZLIB_FOOTER_SIZE],
+                FlushMode::Finish,
+            );
+            let a = if r.0 == CompressResult::Success {
+                crate::adler32::adler32(1, input)
+            } else {
+                0
+            };
+            (r, a)
+        };
         if res != CompressResult::Success {
             return (res, 0);
         }
-        let adler = crate::adler32::adler32(1, input);
 
         let out_idx = 2 + deflate_size;
         unsafe {
@@ -534,15 +590,33 @@ impl Compressor {
         output[9].write(GZIP_OS_UNKNOWN);
 
         let out_len = output.len();
-        let (res, deflate_size, _) = self.compress(
-            input,
-            &mut output[10..out_len - GZIP_FOOTER_SIZE],
-            FlushMode::Finish,
-        );
+        let ((res, deflate_size, _), crc) = if input.len() >= PARALLEL_CHUNK_SIZE {
+            rayon::join(
+                || {
+                    self.compress(
+                        input,
+                        &mut output[10..out_len - GZIP_FOOTER_SIZE],
+                        FlushMode::Finish,
+                    )
+                },
+                || crate::crc32::crc32(0, input),
+            )
+        } else {
+            let r = self.compress(
+                input,
+                &mut output[10..out_len - GZIP_FOOTER_SIZE],
+                FlushMode::Finish,
+            );
+            let c = if r.0 == CompressResult::Success {
+                crate::crc32::crc32(0, input)
+            } else {
+                0
+            };
+            (r, c)
+        };
         if res != CompressResult::Success {
             return (res, 0);
         }
-        let crc = crate::crc32::crc32(0, input);
 
         let mut out_idx = 10 + deflate_size;
         unsafe {

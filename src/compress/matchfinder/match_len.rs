@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use std::cmp::min;
 
 #[cfg(target_arch = "aarch64")]
@@ -254,7 +255,7 @@ pub(super) unsafe fn match_len_avx2(a: *const u8, b: *const u8, max_len: usize) 
         }
         len = 32;
     } else {
-        return match_len_sse2(a, b, max_len);
+        return match_len_sw(a, b, max_len);
     }
 
     // DEFLATE matches are capped at 258 bytes, so a 128-byte loop covers the full range

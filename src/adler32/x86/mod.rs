@@ -4,6 +4,8 @@ use core::arch::x86::*;
 use core::arch::x86_64::*;
 
 pub(super) const BLOCK_SIZE: usize = 4096;
+/// Largest multiple of 64 below zlib's NMAX (5552); safe against u32 overflow for all 0xFF input.
+pub(super) const AVX_BLOCK_SIZE: usize = 5504;
 
 macro_rules! adler32_chunk8 {
     ($s1:expr, $s2:expr, $ptr:expr, $len:expr) => {

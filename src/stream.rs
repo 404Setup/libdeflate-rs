@@ -1,8 +1,27 @@
-use crate::compress::{CompressResult, Compressor, FlushMode};
+use crate::compress::{
+    CompressResult, Compressor, FlushMode, PARALLEL_CHUNK_SIZE, PARALLEL_THRESHOLD,
+};
 use crate::decompress::{DecompressResult, Decompressor, DecompressorState};
 use rayon::prelude::*;
 use std::cmp::min;
 use std::io::{self, Read, Write};
+use std::sync::Mutex;
+
+struct EncoderWorker<'a> {
+    pool: &'a Mutex<Vec<Compressor>>,
+    comp: Option<Compressor>,
+}
+
+impl Drop for EncoderWorker<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking()
+            && let Some(c) = self.comp.take()
+            && let Ok(mut guard) = self.pool.lock()
+        {
+            guard.push(c);
+        }
+    }
+}
 
 fn compress_chunk_into(
     compressor: &mut Compressor,
@@ -48,7 +67,7 @@ pub struct DeflateEncoder<W: Write + Send> {
     buffer: Vec<u8>,
     buffer_size: usize,
     level: usize,
-    compressors: Vec<Compressor>,
+    compressors: Mutex<Vec<Compressor>>,
     output_buffers: Vec<Vec<u8>>,
     failed: bool,
 }
@@ -60,7 +79,7 @@ impl<W: Write + Send> DeflateEncoder<W> {
             buffer: Vec::with_capacity(1024 * 1024),
             buffer_size: 1024 * 1024,
             level,
-            compressors: Vec::new(),
+            compressors: Mutex::new(Vec::new()),
             output_buffers: Vec::new(),
             failed: false,
         }
@@ -85,18 +104,10 @@ impl<W: Write + Send> DeflateEncoder<W> {
     ) -> io::Result<()> {
         let num_chunks = buffer_len.div_ceil(chunk_size);
 
-        if self.compressors.len() < num_chunks {
-            self.compressors
-                .reserve(num_chunks - self.compressors.len());
-            while self.compressors.len() < num_chunks {
-                self.compressors.push(Compressor::new(self.level));
-            }
-        }
-
         if self.output_buffers.len() < num_chunks {
             self.output_buffers
                 .reserve(num_chunks - self.output_buffers.len());
-            let bound = Compressor::deflate_compress_bound(chunk_size) + 5;
+            let bound = Compressor::deflate_compress_bound(chunk_size).saturating_add(5);
             while self.output_buffers.len() < num_chunks {
                 let mut buf = Vec::new();
                 buf.try_reserve_exact(bound).map_err(io::Error::other)?;
@@ -104,19 +115,33 @@ impl<W: Write + Send> DeflateEncoder<W> {
             }
         }
 
+        let level = self.level;
+        let pool = &self.compressors;
         self.buffer
             .par_chunks(chunk_size)
-            .zip(self.compressors.par_iter_mut())
             .zip(self.output_buffers.par_iter_mut())
             .enumerate()
-            .try_for_each(|(i, ((chunk, compressor), output))| -> io::Result<()> {
-                let mode = if final_block && i == num_chunks - 1 {
-                    FlushMode::Finish
-                } else {
-                    FlushMode::Sync
-                };
-                compress_chunk_into(compressor, chunk, output, mode)
-            })?;
+            .try_for_each_init(
+                || {
+                    let comp = pool
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.pop())
+                        .unwrap_or_else(|| Compressor::new(level));
+                    EncoderWorker {
+                        pool,
+                        comp: Some(comp),
+                    }
+                },
+                |worker, (i, (chunk, output))| -> io::Result<()> {
+                    let mode = if final_block && i == num_chunks - 1 {
+                        FlushMode::Finish
+                    } else {
+                        FlushMode::Sync
+                    };
+                    compress_chunk_into(worker.comp.as_mut().unwrap(), chunk, output, mode)
+                },
+            )?;
 
         if let Some(writer) = &mut self.writer {
             for output in self.output_buffers.iter().take(num_chunks) {
@@ -143,24 +168,28 @@ impl<W: Write + Send> DeflateEncoder<W> {
     }
 
     fn flush_buffer_sequential(&mut self, final_block: bool) -> io::Result<()> {
-        if self.compressors.is_empty() {
-            self.compressors.push(Compressor::new(self.level));
-        }
         if self.output_buffers.is_empty() {
             self.output_buffers.push(Vec::new());
         }
+
+        let mut comp = self
+            .compressors
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or_else(|| Compressor::new(self.level));
 
         let mode = if final_block {
             FlushMode::Finish
         } else {
             FlushMode::Sync
         };
-        compress_chunk_into(
-            &mut self.compressors[0],
-            &self.buffer,
-            &mut self.output_buffers[0],
-            mode,
-        )?;
+        let res = compress_chunk_into(&mut comp, &self.buffer, &mut self.output_buffers[0], mode);
+        self.compressors
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(comp);
+        res?;
         if let Some(writer) = &mut self.writer {
             writer.write_all(&self.output_buffers[0])?;
         }
@@ -175,7 +204,6 @@ impl<W: Write + Send> DeflateEncoder<W> {
             return Ok(());
         }
 
-        let chunk_size = 256 * 1024;
         let buffer_len = self.buffer.len();
 
         // A partial write cannot be replayed without corrupting the stream.
@@ -183,8 +211,8 @@ impl<W: Write + Send> DeflateEncoder<W> {
         if self.level == 0 {
             // Stored blocks can be written directly without compressors or output buffers.
             self.flush_buffer_stored(final_block)?;
-        } else if buffer_len > chunk_size {
-            self.flush_buffer_parallel(final_block, chunk_size, buffer_len)?;
+        } else if buffer_len >= PARALLEL_THRESHOLD {
+            self.flush_buffer_parallel(final_block, PARALLEL_CHUNK_SIZE, buffer_len)?;
         } else {
             self.flush_buffer_sequential(final_block)?;
         }
@@ -261,7 +289,8 @@ impl<R: Read> DeflateDecoder<R> {
             input_buffer: vec![0; 32 * 1024],
             input_pos: 0,
             input_cap: 0,
-            window: vec![0; 64 * 1024],
+            // 128 KiB window yields up to 96 KiB per shift instead of 32 KiB.
+            window: vec![0; 128 * 1024],
             read_pos: 0,
             write_pos: 0,
             done: false,

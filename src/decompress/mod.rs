@@ -447,23 +447,17 @@ impl Decompressor {
         }
 
         if flg & GZIP_FNAME != 0 {
-            while in_idx < input.len() && input[in_idx] != 0 {
-                in_idx += 1;
-            }
-            if in_idx >= input.len() {
+            let Some(nul) = input[in_idx..].iter().position(|&b| b == 0) else {
                 return (DecompressResult::ShortInput, 0, 0);
-            }
-            in_idx += 1;
+            };
+            in_idx += nul + 1;
         }
 
         if flg & GZIP_FCOMMENT != 0 {
-            while in_idx < input.len() && input[in_idx] != 0 {
-                in_idx += 1;
-            }
-            if in_idx >= input.len() {
+            let Some(nul) = input[in_idx..].iter().position(|&b| b == 0) else {
                 return (DecompressResult::ShortInput, 0, 0);
-            }
-            in_idx += 1;
+            };
+            in_idx += nul + 1;
         }
 
         if flg & GZIP_FHCRC != 0 {

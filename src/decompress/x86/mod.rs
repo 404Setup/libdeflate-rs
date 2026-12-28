@@ -12,8 +12,7 @@ use self::offsets_small::{
 #[cfg(target_arch = "x86_64")]
 use self::offsets_wide::copy_match_offset_ge_16;
 use crate::decompress::tables::{
-    HUFFDEC_END_OF_BLOCK, HUFFDEC_EXCEPTIONAL, HUFFDEC_LITERAL, HUFFDEC_SUBTABLE_POINTER,
-    OFFSET_TABLEBITS,
+    HUFFDEC_END_OF_BLOCK, HUFFDEC_EXCEPTIONAL, HUFFDEC_SUBTABLE_POINTER, OFFSET_TABLEBITS,
 };
 use crate::decompress::{
     DEFLATE_BLOCKTYPE_DYNAMIC_HUFFMAN, DEFLATE_BLOCKTYPE_STATIC_HUFFMAN,
@@ -28,17 +27,48 @@ use std::arch::x86_64::*;
 unsafe fn copy_match_bmi2(out_next: *mut u8, src: *const u8, offset: usize, length: usize) {
     unsafe {
         if offset >= 16 {
+            #[cfg(target_feature = "avx2")]
+            if offset >= length && length >= 32 {
+                let mut i = 0;
+                while i + 32 < length {
+                    let chunk = _mm256_loadu_si256(src.add(i) as *const __m256i);
+                    _mm256_storeu_si256(out_next.add(i) as *mut __m256i, chunk);
+                    i += 32;
+                }
+                let tail = _mm256_loadu_si256(src.add(length - 32) as *const __m256i);
+                _mm256_storeu_si256(out_next.add(length - 32) as *mut __m256i, tail);
+                return;
+            }
             let v = _mm_loadu_si128(src as *const __m128i);
             _mm_storeu_si128(out_next as *mut __m128i, v);
             if length > 16 {
                 if offset >= length {
-                    std::ptr::copy_nonoverlapping(src.add(16), out_next.add(16), length - 16);
+                    let mut i = 16;
+                    while i + 16 < length {
+                        let chunk = _mm_loadu_si128(src.add(i) as *const __m128i);
+                        _mm_storeu_si128(out_next.add(i) as *mut __m128i, chunk);
+                        i += 16;
+                    }
+                    let tail = _mm_loadu_si128(src.add(length - 16) as *const __m128i);
+                    _mm_storeu_si128(out_next.add(length - 16) as *mut __m128i, tail);
                 } else {
                     copy_match_offset_ge_16(out_next, src, v, offset, length);
                 }
             }
         } else if offset >= length {
-            std::ptr::copy_nonoverlapping(src, out_next, length);
+            if length >= 8 {
+                let a = (src as *const u64).read_unaligned();
+                let b = (src.add(length - 8) as *const u64).read_unaligned();
+                (out_next as *mut u64).write_unaligned(a);
+                (out_next.add(length - 8) as *mut u64).write_unaligned(b);
+            } else if length >= 4 {
+                let a = (src as *const u32).read_unaligned();
+                let b = (src.add(length - 4) as *const u32).read_unaligned();
+                (out_next as *mut u32).write_unaligned(a);
+                (out_next.add(length - 4) as *mut u32).write_unaligned(b);
+            } else {
+                std::ptr::copy_nonoverlapping(src, out_next, length);
+            }
         } else {
             match offset {
                 1 => {
@@ -156,21 +186,73 @@ pub unsafe fn decompress_bmi2_ptr(
                     let out_ptr_end = out_ptr_start.add(out_len);
                     let mut out_next = out_ptr_start.add(out_idx);
 
+                    let litlen_tablebits = d.litlen_tablebits as u32;
+
+                    // Reserve 258 output bytes for a max match plus 3 bytes for unrolled literals.
                     while in_ptr_end.offset_from(in_next) >= 15
-                        && out_ptr_end.offset_from(out_next) >= 258
+                        && out_ptr_end.offset_from(out_next) >= 261
                     {
-                        if bitsleft < 32 {
+                        debug_assert!(bitsleft < 64);
+                        let word = u64::from_le((in_next as *const u64).read_unaligned());
+                        bitbuf |= word << bitsleft;
+                        in_next = in_next.add(((63 - bitsleft) >> 3) as usize);
+                        bitsleft |= 56;
+
+                        let table_idx = _bzhi_u64(bitbuf, litlen_tablebits) as usize;
+                        let mut entry = *d.litlen_decode_table.get_unchecked(table_idx);
+
+                        if (entry as i32) < 0 {
+                            // After refill bitsleft >= 56 and litlen_tablebits <= 11, so up to
+                            // 4 main-table literals can be decoded without refilling (bitsleft >= 12).
+                            let total_bits = entry & 0xFF;
+                            bitbuf >>= total_bits;
+                            bitsleft -= total_bits;
+                            *out_next = (entry >> 16) as u8;
+                            out_next = out_next.add(1);
+
+                            entry = *d
+                                .litlen_decode_table
+                                .get_unchecked(_bzhi_u64(bitbuf, litlen_tablebits) as usize);
+                            if (entry as i32) < 0 {
+                                let tb2 = entry & 0xFF;
+                                bitbuf >>= tb2;
+                                bitsleft -= tb2;
+                                *out_next = (entry >> 16) as u8;
+                                out_next = out_next.add(1);
+
+                                entry = *d
+                                    .litlen_decode_table
+                                    .get_unchecked(_bzhi_u64(bitbuf, litlen_tablebits) as usize);
+                                if (entry as i32) < 0 {
+                                    let tb3 = entry & 0xFF;
+                                    bitbuf >>= tb3;
+                                    bitsleft -= tb3;
+                                    *out_next = (entry >> 16) as u8;
+                                    out_next = out_next.add(1);
+
+                                    entry = *d.litlen_decode_table.get_unchecked(_bzhi_u64(
+                                        bitbuf,
+                                        litlen_tablebits,
+                                    )
+                                        as usize);
+                                    if (entry as i32) < 0 {
+                                        let tb4 = entry & 0xFF;
+                                        bitbuf >>= tb4;
+                                        bitsleft -= tb4;
+                                        *out_next = (entry >> 16) as u8;
+                                        out_next = out_next.add(1);
+                                        continue;
+                                    }
+                                }
+                            }
+                            // Fall through with the already-fetched non-literal entry.
+                            // At least 8 input bytes remain after the top-of-loop refill.
                             let word = u64::from_le((in_next as *const u64).read_unaligned());
                             bitbuf |= word << bitsleft;
                             in_next = in_next.add(((63 - bitsleft) >> 3) as usize);
                             bitsleft |= 56;
                         }
 
-                        let table_idx = _bzhi_u64(bitbuf, d.litlen_tablebits as u32) as usize;
-                        let mut entry = *d.litlen_decode_table.get_unchecked(table_idx);
-
-                        let outer_saved_bitbuf = bitbuf;
-                        let outer_saved_bitsleft = bitsleft;
                         if entry & HUFFDEC_EXCEPTIONAL != 0 {
                             if entry & HUFFDEC_END_OF_BLOCK != 0 {
                                 bitbuf >>= entry as u8;
@@ -194,42 +276,33 @@ pub unsafe fn decompress_bmi2_ptr(
                                         eob_found = true;
                                         break;
                                     }
-                                    bitbuf = outer_saved_bitbuf;
-                                    bitsleft = outer_saved_bitsleft;
-                                    break;
+                                    in_idx = in_next.offset_from(in_ptr_start) as usize;
+                                    out_idx = out_next.offset_from(out_ptr_start) as usize;
+                                    return (DecompressResult::BadData, in_idx, out_idx);
                                 }
                             } else {
-                                break;
+                                in_idx = in_next.offset_from(in_ptr_start) as usize;
+                                out_idx = out_next.offset_from(out_ptr_start) as usize;
+                                return (DecompressResult::BadData, in_idx, out_idx);
                             }
                         }
 
                         let saved_bitbuf = bitbuf;
                         let total_bits = entry & 0xFF;
-                        if bitsleft < total_bits {
-                            bitbuf = outer_saved_bitbuf;
-                            bitsleft = outer_saved_bitsleft;
-                            break;
-                        }
                         bitbuf >>= total_bits;
                         bitsleft -= total_bits;
 
-                        if entry & HUFFDEC_LITERAL != 0 {
+                        if (entry as i32) < 0 {
                             *out_next = (entry >> 16) as u8;
                             out_next = out_next.add(1);
                         } else {
                             let mut length = (entry >> 16) as usize;
                             let len = (entry >> 8) & 0xFF;
                             let extra_bits = total_bits - len;
-                            if extra_bits > 0 {
-                                length += _bzhi_u64(saved_bitbuf >> len, extra_bits) as usize;
-                            }
+                            length += _bzhi_u64(saved_bitbuf >> len, extra_bits) as usize;
 
-                            if bitsleft < 32 {
-                                let word = u64::from_le((in_next as *const u64).read_unaligned());
-                                bitbuf |= word << bitsleft;
-                                in_next = in_next.add(((63 - bitsleft) >> 3) as usize);
-                                bitsleft |= 56;
-                            }
+                            // Max litlen+extra is 20 bits, leaving >= 36 bits for offset+extra (max 28).
+                            debug_assert!(bitsleft >= 28);
 
                             let offset_idx = _bzhi_u64(bitbuf, OFFSET_TABLEBITS as u32) as usize;
                             let mut entry = *d.offset_decode_table.get_unchecked(offset_idx);
@@ -264,9 +337,7 @@ pub unsafe fn decompress_bmi2_ptr(
                             let mut offset = (entry >> 16) as usize;
                             let len = (entry >> 8) & 0xFF;
                             let extra_bits = total_bits - len;
-                            if extra_bits > 0 {
-                                offset += _bzhi_u64(saved_bitbuf >> len, extra_bits) as usize;
-                            }
+                            offset += _bzhi_u64(saved_bitbuf >> len, extra_bits) as usize;
 
                             let current_out_idx = out_next.offset_from(out_ptr_start) as usize;
                             if offset > current_out_idx {
@@ -279,6 +350,8 @@ pub unsafe fn decompress_bmi2_ptr(
                             out_next = out_next.add(length);
                         }
                     }
+
+                    // Always sync cursors after loop exit, including EOB right after a refill.
                     in_idx = in_next.offset_from(in_ptr_start) as usize;
                     out_idx = out_next.offset_from(out_ptr_start) as usize;
                 }

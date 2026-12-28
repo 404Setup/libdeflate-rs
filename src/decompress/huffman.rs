@@ -4,10 +4,11 @@ use crate::common::*;
 use std::cmp::min;
 use std::sync::OnceLock;
 
+const STATIC_LITLEN_ENTRIES: usize = 1 << 9;
+
 struct StaticHuffmanData {
-    offset_decode_table: [u32; OFFSET_ENOUGH],
-    litlen_decode_table: [u32; LITLEN_ENOUGH],
-    lens: [u8; DEFLATE_NUM_LITLEN_SYMS + DEFLATE_NUM_OFFSET_SYMS + DEFLATE_MAX_LENS_OVERRUN],
+    offset_decode_table: [u32; 1 << OFFSET_TABLEBITS],
+    litlen_decode_table: [u32; STATIC_LITLEN_ENTRIES],
     litlen_tablebits: usize,
 }
 
@@ -87,20 +88,26 @@ impl Decompressor {
             d.lens[288..288 + 32].fill(5);
             d.build_offset_decode_table(288, 32);
             d.build_litlen_decode_table(288);
+            debug_assert_eq!(1 << d.litlen_tablebits, STATIC_LITLEN_ENTRIES);
+
+            let mut offset_decode_table = [0u32; 1 << OFFSET_TABLEBITS];
+            let mut litlen_decode_table = [0u32; STATIC_LITLEN_ENTRIES];
+            offset_decode_table.copy_from_slice(&d.offset_decode_table[..1 << OFFSET_TABLEBITS]);
+            litlen_decode_table.copy_from_slice(&d.litlen_decode_table[..STATIC_LITLEN_ENTRIES]);
 
             StaticHuffmanData {
-                offset_decode_table: d.offset_decode_table,
-                litlen_decode_table: d.litlen_decode_table,
-                lens: d.lens,
+                offset_decode_table,
+                litlen_decode_table,
                 litlen_tablebits: d.litlen_tablebits,
             }
         });
 
-        self.offset_decode_table
+        // Static Huffman codes have max litlen len 9 (512 entries, no subtables)
+        // and max offset len 5 (256 entries within OFFSET_TABLEBITS=8, no subtables).
+        self.offset_decode_table[..1 << OFFSET_TABLEBITS]
             .copy_from_slice(&data.offset_decode_table);
-        self.litlen_decode_table
+        self.litlen_decode_table[..STATIC_LITLEN_ENTRIES]
             .copy_from_slice(&data.litlen_decode_table);
-        self.lens.copy_from_slice(&data.lens);
         self.litlen_tablebits = data.litlen_tablebits;
         self.static_codes_loaded = true;
     }
@@ -305,13 +312,9 @@ fn build_decode_table(
                 return true;
             }
             let diff = codeword ^ ((cur_table_end as u32) - 1);
-            if diff == 0 {
-                codeword = 0;
-            } else {
-                let bit = 1 << bsr32(diff);
-                codeword &= bit - 1;
-                codeword |= bit;
-            }
+            let bit = 1 << bsr32(diff);
+            codeword &= bit - 1;
+            codeword |= bit;
             count -= 1;
         }
         loop {

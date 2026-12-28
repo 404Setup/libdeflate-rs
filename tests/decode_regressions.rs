@@ -519,3 +519,129 @@ fn exhaustive_match_offsets_1_to_65_all_lengths() {
     }
 }
 
+#[test]
+fn fast_loop_eob_after_refill_reports_exact_consumed_and_handles_multiblock() {
+    // Emit a non-final static block (varying literal count so bitsleft < 32 triggers
+    // a refill right before EOB) followed by a final static block with trailing padding.
+    for lit_count in 0..32usize {
+        let mut bw = BitWriter::new();
+        bw.write(2, 3); // BFINAL=0, BTYPE=01 (static)
+        for i in 0..lit_count {
+            let b = (i % 96) as u8;
+            bw.write_huff(0b00110000 + b as u32, 8);
+        }
+        bw.write_huff(0, 7); // EOB of block 1
+        let block1_bits = bw.bits.len();
+
+        bw.write(3, 3); // BFINAL=1, BTYPE=01 (static)
+        bw.write_huff(0b00110000 + b'Z' as u32, 8);
+        bw.write_huff(0, 7); // EOB of block 2
+        let exact_bytes = bw.bits.len().div_ceil(8);
+
+        let mut stream = bw.finish();
+        stream.resize(exact_bytes + 32, 0xA5);
+
+        let mut expected: Vec<u8> = (0..lit_count).map(|i| (i % 96) as u8).collect();
+        expected.push(b'Z');
+
+        let mut out = vec![0u8; expected.len() + 512];
+        let (res, consumed, produced) = Decompressor::new().decompress(&stream, &mut out);
+        assert_eq!(
+            res,
+            DecompressResult::Success,
+            "lit_count={lit_count} block1_bits={block1_bits}"
+        );
+        assert_eq!(consumed, exact_bytes, "lit_count={lit_count}");
+        assert_eq!(produced, expected.len(), "lit_count={lit_count}");
+        assert_eq!(&out[..produced], &expected[..], "lit_count={lit_count}");
+
+        // Also verify single final block with varying literal counts + trailing bytes.
+        let mut bw1 = BitWriter::new();
+        bw1.write(3, 3);
+        for i in 0..lit_count {
+            let b = (i % 96) as u8;
+            bw1.write_huff(0b00110000 + b as u32, 8);
+        }
+        bw1.write_huff(0, 7);
+        let single_exact = bw1.bits.len().div_ceil(8);
+        let mut single = bw1.finish();
+        single.resize(single_exact + 32, 0x5A);
+        let (res1, consumed1, produced1) = Decompressor::new().decompress(&single, &mut out);
+        assert_eq!(res1, DecompressResult::Success, "single lit_count={lit_count}");
+        assert_eq!(consumed1, single_exact, "single lit_count={lit_count}");
+        assert_eq!(produced1, lit_count, "single lit_count={lit_count}");
+        assert_eq!(
+            &out[..produced1],
+            &expected[..lit_count],
+            "single lit_count={lit_count}"
+        );
+    }
+}
+
+#[test]
+fn rejects_reserved_litlen_and_offset_symbols_even_with_full_history() {
+    // Emit a stored block of 32768 bytes first so any decoded offset (<= 32768)
+    // would be within history unless the symbol itself is rejected.
+    let mut prefix = vec![0x00, 0x00, 0x80, 0xFF, 0x7F];
+    prefix.resize(5 + 32768, b'A');
+
+    // Reserved litlen symbols 286 and 287.
+    for bad_litlen in [286usize, 287usize] {
+        let mut litlen_lens = vec![0u8; bad_litlen + 1];
+        litlen_lens[256] = 1;
+        litlen_lens[bad_litlen] = 1;
+        let block = build_dynamic_stream(&litlen_lens, &[0u8], |bw| {
+            bw.write_huff(1, 1); // symbol 286 or 287
+            bw.write_huff(0, 1); // EOB
+            bw.write(0, 256);
+        });
+        let mut stream = prefix.clone();
+        stream.extend_from_slice(&block);
+        let mut out = vec![0u8; 32768 + 1024];
+        assert_eq!(
+            Decompressor::new().decompress(&stream, &mut out).0,
+            DecompressResult::BadData,
+            "one-shot bad_litlen={bad_litlen}"
+        );
+        assert_eq!(
+            Decompressor::new()
+                .decompress_streaming(&stream, &mut out, &mut 0)
+                .0,
+            DecompressResult::BadData,
+            "streaming bad_litlen={bad_litlen}"
+        );
+    }
+
+    // Reserved offset symbols 30 and 31.
+    for bad_off in [30usize, 31usize] {
+        let mut litlen_lens = vec![0u8; 258];
+        litlen_lens[256] = 1;
+        litlen_lens[257] = 1;
+        let mut off_lens = vec![0u8; bad_off + 1];
+        off_lens[bad_off] = 1;
+        let block = build_dynamic_stream(&litlen_lens, &off_lens, |bw| {
+            bw.write_huff(1, 1); // length 3 (sym 257)
+            bw.write_huff(0, 1); // reserved offset sym 30 or 31
+            bw.write(0, 13);
+            bw.write_huff(0, 1); // EOB
+            bw.write(0, 256);
+        });
+        let mut stream = prefix.clone();
+        stream.extend_from_slice(&block);
+        let mut out = vec![0u8; 32768 + 1024];
+        assert_eq!(
+            Decompressor::new().decompress(&stream, &mut out).0,
+            DecompressResult::BadData,
+            "one-shot bad_off={bad_off}"
+        );
+        assert_eq!(
+            Decompressor::new()
+                .decompress_streaming(&stream, &mut out, &mut 0)
+                .0,
+            DecompressResult::BadData,
+            "streaming bad_off={bad_off}"
+        );
+    }
+}
+
+

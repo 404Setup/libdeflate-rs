@@ -14,6 +14,49 @@ pub const MATCHFINDER_WINDOW_SIZE: usize = 32768;
 macro_rules! dispatch_match_len {
     ($strategy:expr, $m:ident => $body:expr) => {{
         use $crate::compress::matchfinder::match_len::*;
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vl",
+            target_feature = "avx512bw"
+        ))]
+        {
+            let _ = $strategy;
+            type $m = Avx10Strategy;
+            $body
+        }
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(target_feature = "avx512vl"),
+            target_feature = "avx512bw"
+        ))]
+        {
+            let _ = $strategy;
+            type $m = Avx512Strategy;
+            $body
+        }
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(target_feature = "avx512bw"),
+            target_feature = "avx2"
+        ))]
+        {
+            let _ = $strategy;
+            type $m = Avx2Strategy;
+            $body
+        }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            let _ = $strategy;
+            type $m = NeonStrategy;
+            $body
+        }
+        #[cfg(not(any(
+            all(
+                target_arch = "x86_64",
+                any(target_feature = "avx2", target_feature = "avx512bw")
+            ),
+            all(target_arch = "aarch64", target_feature = "neon")
+        )))]
         match $strategy {
             MatchLenStrategy::Scalar => {
                 type $m = ScalarStrategy;
@@ -51,7 +94,6 @@ macro_rules! dispatch_match_len {
 pub(super) use dispatch_match_len;
 
 pub trait MatchFinderTrait {
-    fn reset(&mut self);
     fn prepare(&mut self, len: usize);
     fn advance(&mut self, len: usize);
     fn find_match(
@@ -92,10 +134,6 @@ macro_rules! impl_matchfinder_trait {
      find_matches($self4:ident, $fmd:ident, $fmp:ident, $fmmd:ident, $fmnl:ident, $fmm:ident) $fm_matches_body:block
     ) => {
         impl MatchFinderTrait for $t {
-            fn reset(&mut self) {
-                self.reset();
-            }
-
             fn prepare(&mut self, len: usize) {
                 self.prepare(len);
             }

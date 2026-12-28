@@ -712,13 +712,29 @@ pub(super) unsafe fn copy_match_offset_ge_16(
         63 => decompress_offset_cycle4::<1>(out_next, src, v, length),
         64 => decompress_offset_64(out_next, src, v, length),
         _ => {
-            let init = std::cmp::min(offset, length);
-            std::ptr::copy_nonoverlapping(src, out_next, init);
-            let mut copied = init;
-            while copied < length {
-                let to_copy = std::cmp::min(length - copied, copied);
-                std::ptr::copy_nonoverlapping(out_next, out_next.add(copied), to_copy);
-                copied += to_copy;
+            // offset > 64 and length > offset (>= 66), so bytes 0..16 are already copied
+            // and every 32-byte chunk (plus the final 32-byte tail) reads strictly written bytes.
+            #[cfg(target_feature = "avx2")]
+            {
+                let mut i = 16;
+                while i + 32 < length {
+                    let chunk = _mm256_loadu_si256(src.add(i) as *const __m256i);
+                    _mm256_storeu_si256(out_next.add(i) as *mut __m256i, chunk);
+                    i += 32;
+                }
+                let tail = _mm256_loadu_si256(src.add(length - 32) as *const __m256i);
+                _mm256_storeu_si256(out_next.add(length - 32) as *mut __m256i, tail);
+            }
+            #[cfg(not(target_feature = "avx2"))]
+            {
+                let mut i = 16;
+                while i + 16 < length {
+                    let chunk = _mm_loadu_si128(src.add(i) as *const __m128i);
+                    _mm_storeu_si128(out_next.add(i) as *mut __m128i, chunk);
+                    i += 16;
+                }
+                let tail = _mm_loadu_si128(src.add(length - 16) as *const __m128i);
+                _mm_storeu_si128(out_next.add(length - 16) as *mut __m128i, tail);
             }
         }
     }

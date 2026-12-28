@@ -35,6 +35,21 @@ impl<'a> Bitstream<'a> {
     /// * `bits` must not have any bits set above `count`.
     #[inline(always)]
     pub unsafe fn write_bits_upto_32(&mut self, bits: u32, count: u32) -> bool {
+        debug_assert!(count > 0);
+        debug_assert!(count <= 32);
+        if self.out_idx + 8 <= self.output.len() {
+            let bitcount = self.bitcount;
+            let new_bitcount = bitcount + count;
+            let bitbuf = self.bitbuf | ((bits as u64) << bitcount);
+            std::ptr::write_unaligned(
+                self.output.as_mut_ptr().add(self.out_idx) as *mut u64,
+                bitbuf.to_le(),
+            );
+            self.out_idx += (new_bitcount >> 3) as usize;
+            self.bitbuf = bitbuf >> (new_bitcount & !7);
+            self.bitcount = new_bitcount & 7;
+            return true;
+        }
         self.write_bits_unchecked(bits, count)
     }
 
