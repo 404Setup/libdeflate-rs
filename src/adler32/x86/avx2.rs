@@ -4,8 +4,8 @@ use core::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
-use super::{AVX_BLOCK_SIZE, hsum_epi32_avx2, hsum_epi32_sse2};
-use crate::adler32::reduce_mod_65521;
+use super::{AVX_BLOCK_SIZE, VNNI_AVX2_BLOCK_SIZE, hsum_epi32_avx2, hsum_epi32_avx2_u64, hsum_epi32_sse2};
+use crate::adler32::{reduce_mod_65521, reduce_mod_65521_u64};
 
 #[inline(never)]
 #[target_feature(enable = "avx2")]
@@ -230,8 +230,7 @@ pub unsafe fn adler32_x86_avx2_vnni(adler: u32, p: &[u8]) -> u32 {
     let v_zero = _mm256_setzero_si256();
 
     while data.len() >= 32 {
-        let n = std::cmp::min(data.len(), AVX_BLOCK_SIZE) & !31;
-        s2 = reduce_mod_65521(s2 + s1 * n as u32);
+        let n = std::cmp::min(data.len(), VNNI_AVX2_BLOCK_SIZE) & !31;
 
         let mut v_s1 = _mm256_setzero_si256();
         let mut v_s2 = _mm256_setzero_si256();
@@ -375,10 +374,11 @@ pub unsafe fn adler32_x86_avx2_vnni(adler: u32, p: &[u8]) -> u32 {
             chunk_n -= 32;
         }
 
-        v_s2 = _mm256_add_epi32(v_s2, _mm256_slli_epi32(v_s1_sums, 5));
+        let s1_add = hsum_epi32_avx2(v_s1);
+        let s2_add = hsum_epi32_avx2_u64(v_s2) + (hsum_epi32_avx2_u64(v_s1_sums) << 5);
 
-        s1 = reduce_mod_65521(s1 + hsum_epi32_avx2(v_s1));
-        s2 = reduce_mod_65521(s2 + hsum_epi32_avx2(v_s2));
+        s2 = reduce_mod_65521_u64(s2 as u64 + s1 as u64 * n as u64 + s2_add);
+        s1 = reduce_mod_65521(s1 + s1_add);
     }
 
     if data.len() >= 16 {

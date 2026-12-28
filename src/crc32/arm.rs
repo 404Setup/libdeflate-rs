@@ -55,17 +55,36 @@ pub(crate) const CRC32_SHIFT_1024: [u32; 32] = {
     even
 };
 
-#[inline(always)]
-pub(crate) fn shift_crc_1024(mut crc: u32) -> u32 {
-    let mut res = 0u32;
-    let mut i = 0;
-    while crc != 0 {
-        let mask = ((crc & 1) as i32).wrapping_neg() as u32;
-        res ^= CRC32_SHIFT_1024[i] & mask;
-        crc >>= 1;
-        i += 1;
+/// Byte-sliced 4x256 lookup table for `shift_crc_1024`, turning the 32-step bit loop
+/// into 4 table lookups and 3 XORs per stripe combine.
+pub(crate) const CRC32_SHIFT_1024_T4: [[u32; 256]; 4] = {
+    let mut tables = [[0u32; 256]; 4];
+    let mut lane = 0;
+    while lane < 4 {
+        let mut b = 0;
+        while b < 256 {
+            let mut val = 0u32;
+            let mut bit = 0;
+            while bit < 8 {
+                if ((b >> bit) & 1) != 0 {
+                    val ^= CRC32_SHIFT_1024[lane * 8 + bit];
+                }
+                bit += 1;
+            }
+            tables[lane][b] = val;
+            b += 1;
+        }
+        lane += 1;
     }
-    res
+    tables
+};
+
+#[inline(always)]
+pub(crate) fn shift_crc_1024(crc: u32) -> u32 {
+    CRC32_SHIFT_1024_T4[0][(crc & 0xFF) as usize]
+        ^ CRC32_SHIFT_1024_T4[1][((crc >> 8) & 0xFF) as usize]
+        ^ CRC32_SHIFT_1024_T4[2][((crc >> 16) & 0xFF) as usize]
+        ^ CRC32_SHIFT_1024_T4[3][(crc >> 24) as usize]
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -87,6 +106,7 @@ pub unsafe fn crc32_arm(mut crc: u32, p: &[u8]) -> u32 {
     }
 
     // 4-way stripe processing breaks the serial ~3-cycle latency dependency of __crc32d.
+    // `ptr` is now 8-byte aligned and ARM_CRC_STRIPE is a multiple of 8.
     while len >= ARM_CRC_BLOCK {
         let mut c0 = crc;
         let mut c1 = 0u32;
@@ -101,25 +121,25 @@ pub unsafe fn crc32_arm(mut crc: u32, p: &[u8]) -> u32 {
         let mut i = 0;
         let words = ARM_CRC_STRIPE / 8;
         while i + 4 <= words {
-            c0 = __crc32d(c0, u64::from_le(p0.add(i).read_unaligned()));
-            c1 = __crc32d(c1, u64::from_le(p1.add(i).read_unaligned()));
-            c2 = __crc32d(c2, u64::from_le(p2.add(i).read_unaligned()));
-            c3 = __crc32d(c3, u64::from_le(p3.add(i).read_unaligned()));
+            c0 = __crc32d(c0, u64::from_le(p0.add(i).read()));
+            c1 = __crc32d(c1, u64::from_le(p1.add(i).read()));
+            c2 = __crc32d(c2, u64::from_le(p2.add(i).read()));
+            c3 = __crc32d(c3, u64::from_le(p3.add(i).read()));
 
-            c0 = __crc32d(c0, u64::from_le(p0.add(i + 1).read_unaligned()));
-            c1 = __crc32d(c1, u64::from_le(p1.add(i + 1).read_unaligned()));
-            c2 = __crc32d(c2, u64::from_le(p2.add(i + 1).read_unaligned()));
-            c3 = __crc32d(c3, u64::from_le(p3.add(i + 1).read_unaligned()));
+            c0 = __crc32d(c0, u64::from_le(p0.add(i + 1).read()));
+            c1 = __crc32d(c1, u64::from_le(p1.add(i + 1).read()));
+            c2 = __crc32d(c2, u64::from_le(p2.add(i + 1).read()));
+            c3 = __crc32d(c3, u64::from_le(p3.add(i + 1).read()));
 
-            c0 = __crc32d(c0, u64::from_le(p0.add(i + 2).read_unaligned()));
-            c1 = __crc32d(c1, u64::from_le(p1.add(i + 2).read_unaligned()));
-            c2 = __crc32d(c2, u64::from_le(p2.add(i + 2).read_unaligned()));
-            c3 = __crc32d(c3, u64::from_le(p3.add(i + 2).read_unaligned()));
+            c0 = __crc32d(c0, u64::from_le(p0.add(i + 2).read()));
+            c1 = __crc32d(c1, u64::from_le(p1.add(i + 2).read()));
+            c2 = __crc32d(c2, u64::from_le(p2.add(i + 2).read()));
+            c3 = __crc32d(c3, u64::from_le(p3.add(i + 2).read()));
 
-            c0 = __crc32d(c0, u64::from_le(p0.add(i + 3).read_unaligned()));
-            c1 = __crc32d(c1, u64::from_le(p1.add(i + 3).read_unaligned()));
-            c2 = __crc32d(c2, u64::from_le(p2.add(i + 3).read_unaligned()));
-            c3 = __crc32d(c3, u64::from_le(p3.add(i + 3).read_unaligned()));
+            c0 = __crc32d(c0, u64::from_le(p0.add(i + 3).read()));
+            c1 = __crc32d(c1, u64::from_le(p1.add(i + 3).read()));
+            c2 = __crc32d(c2, u64::from_le(p2.add(i + 3).read()));
+            c3 = __crc32d(c3, u64::from_le(p3.add(i + 3).read()));
             i += 4;
         }
 
@@ -133,20 +153,20 @@ pub unsafe fn crc32_arm(mut crc: u32, p: &[u8]) -> u32 {
 
     while len >= 64 {
         let p64 = ptr as *const u64;
-        crc = __crc32d(crc, u64::from_le(p64.read_unaligned()));
-        crc = __crc32d(crc, u64::from_le(p64.add(1).read_unaligned()));
-        crc = __crc32d(crc, u64::from_le(p64.add(2).read_unaligned()));
-        crc = __crc32d(crc, u64::from_le(p64.add(3).read_unaligned()));
-        crc = __crc32d(crc, u64::from_le(p64.add(4).read_unaligned()));
-        crc = __crc32d(crc, u64::from_le(p64.add(5).read_unaligned()));
-        crc = __crc32d(crc, u64::from_le(p64.add(6).read_unaligned()));
-        crc = __crc32d(crc, u64::from_le(p64.add(7).read_unaligned()));
+        crc = __crc32d(crc, u64::from_le(p64.read()));
+        crc = __crc32d(crc, u64::from_le(p64.add(1).read()));
+        crc = __crc32d(crc, u64::from_le(p64.add(2).read()));
+        crc = __crc32d(crc, u64::from_le(p64.add(3).read()));
+        crc = __crc32d(crc, u64::from_le(p64.add(4).read()));
+        crc = __crc32d(crc, u64::from_le(p64.add(5).read()));
+        crc = __crc32d(crc, u64::from_le(p64.add(6).read()));
+        crc = __crc32d(crc, u64::from_le(p64.add(7).read()));
         ptr = ptr.add(64);
         len -= 64;
     }
 
     while len >= 8 {
-        crc = __crc32d(crc, u64::from_le((ptr as *const u64).read_unaligned()));
+        crc = __crc32d(crc, u64::from_le((ptr as *const u64).read()));
         ptr = ptr.add(8);
         len -= 8;
     }

@@ -16,7 +16,7 @@ use self::block_split::BlockSplitStats;
 use self::matchfinder::{BtMatchFinder, HtMatchFinder, MatchFinder, MatchFinderTrait};
 use self::seq_writer::Sequence;
 use self::tables::{
-    LENGTH_WRITE_TABLE, OFFSET_BASE_TABLE, OFFSET_EXTRA_BITS_TABLE, get_offset_slot, static_tables,
+    LENGTH_WRITE_TABLE, OFFSET_BASE_TABLE, OFFSET_EXTRA_BITS_TABLE, static_tables,
 };
 use crate::common::*;
 use rayon::prelude::*;
@@ -283,6 +283,9 @@ impl Compressor {
 
             let chunk_size = PARALLEL_CHUNK_SIZE;
             let num_chunks = input.len().div_ceil(chunk_size);
+            if output.len() < (num_chunks - 1) * 5 {
+                return (CompressResult::InsufficientSpace, 0, 0);
+            }
             let chunk_bound = Self::deflate_compress_bound(chunk_size).saturating_add(5);
             if self.output_buffers.len() < num_chunks {
                 self.output_buffers
@@ -397,11 +400,11 @@ impl Compressor {
 
         while in_idx < input.len() {
             let (processed, bits) = if self.compression_level < 2 {
-                self.calculate_block_size_fast(mf, input, in_idx)
+                self.calculate_block_size_fast(mf, input, in_idx, total_bits)
             } else if self.compression_level >= 10 {
-                self.calculate_block_size_near_optimal(mf, input, in_idx)
+                self.calculate_block_size_near_optimal(mf, input, in_idx, total_bits)
             } else {
-                self.calculate_block_size_greedy_lazy(mf, input, in_idx)
+                self.calculate_block_size_greedy_lazy(mf, input, in_idx, total_bits)
             };
 
             in_idx += processed;
@@ -479,16 +482,6 @@ impl Compressor {
                 huff_len as u32
             };
             self.offset_slot_costs[slot] = sym_cost + extra_bits;
-        }
-    }
-
-    #[inline(always)]
-    fn get_match_cost(&self, len: usize, offset: usize) -> u32 {
-        unsafe {
-            let len_cost = *self.length_costs.get_unchecked(len);
-            let off_slot = get_offset_slot(offset);
-            let off_cost = *self.offset_slot_costs.get_unchecked(off_slot);
-            len_cost + off_cost
         }
     }
 

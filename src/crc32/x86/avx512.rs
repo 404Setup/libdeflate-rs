@@ -218,46 +218,21 @@ pub unsafe fn crc32_x86_vpclmulqdq_avx512_vl512(crc: u32, p: &[u8]) -> u32 {
             CRC32_X4127_MODG as i64,
         );
 
+        let mut ptr = data.as_ptr();
         while len >= 512 {
-            v0 = fold_vec512(v0, _mm512_loadu_si512(data.as_ptr() as *const _), mults_8v);
-            v1 = fold_vec512(
-                v1,
-                _mm512_loadu_si512(data.as_ptr().add(64) as *const _),
-                mults_8v,
-            );
-            v2 = fold_vec512(
-                v2,
-                _mm512_loadu_si512(data.as_ptr().add(128) as *const _),
-                mults_8v,
-            );
-            v3 = fold_vec512(
-                v3,
-                _mm512_loadu_si512(data.as_ptr().add(192) as *const _),
-                mults_8v,
-            );
-            v4 = fold_vec512(
-                v4,
-                _mm512_loadu_si512(data.as_ptr().add(256) as *const _),
-                mults_8v,
-            );
-            v5 = fold_vec512(
-                v5,
-                _mm512_loadu_si512(data.as_ptr().add(320) as *const _),
-                mults_8v,
-            );
-            v6 = fold_vec512(
-                v6,
-                _mm512_loadu_si512(data.as_ptr().add(384) as *const _),
-                mults_8v,
-            );
-            v7 = fold_vec512(
-                v7,
-                _mm512_loadu_si512(data.as_ptr().add(448) as *const _),
-                mults_8v,
-            );
-            data = &data[512..];
+            v0 = fold_vec512(v0, _mm512_loadu_si512(ptr as *const _), mults_8v);
+            v1 = fold_vec512(v1, _mm512_loadu_si512(ptr.add(64) as *const _), mults_8v);
+            v2 = fold_vec512(v2, _mm512_loadu_si512(ptr.add(128) as *const _), mults_8v);
+            v3 = fold_vec512(v3, _mm512_loadu_si512(ptr.add(192) as *const _), mults_8v);
+            v4 = fold_vec512(v4, _mm512_loadu_si512(ptr.add(256) as *const _), mults_8v);
+            v5 = fold_vec512(v5, _mm512_loadu_si512(ptr.add(320) as *const _), mults_8v);
+            v6 = fold_vec512(v6, _mm512_loadu_si512(ptr.add(384) as *const _), mults_8v);
+            v7 = fold_vec512(v7, _mm512_loadu_si512(ptr.add(448) as *const _), mults_8v);
+            ptr = ptr.add(512);
             len -= 512;
         }
+        let consumed = ptr.offset_from(data.as_ptr()) as usize;
+        data = &data[consumed..];
 
         let mults_4v = _mm512_set_epi64(
             CRC32_X2015_MODG as i64,

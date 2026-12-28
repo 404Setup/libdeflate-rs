@@ -149,6 +149,20 @@ impl Decompressor {
     ) -> (DecompressResult, usize, usize) {
         #[cfg(all(
             target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "bmi2",
+            target_feature = "ssse3",
+            target_feature = "sse4.1"
+        ))]
+        {
+            let res = unsafe { x86::decompress_bmi2_avx2_ptr(self, input, out_ptr, out_len) };
+            self.reset_stream_state();
+            res
+        }
+
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(target_feature = "avx2"),
             target_feature = "bmi2",
             target_feature = "ssse3",
             target_feature = "sse4.1"
@@ -168,6 +182,15 @@ impl Decompressor {
         {
             #[cfg(target_arch = "x86_64")]
             {
+                if is_x86_feature_detected!("avx2")
+                    && is_x86_feature_detected!("bmi2")
+                    && is_x86_feature_detected!("ssse3")
+                    && is_x86_feature_detected!("sse4.1")
+                {
+                    let res = unsafe { x86::decompress_bmi2_avx2_ptr(self, input, out_ptr, out_len) };
+                    self.reset_stream_state();
+                    return res;
+                }
                 if is_x86_feature_detected!("bmi2")
                     && is_x86_feature_detected!("ssse3")
                     && is_x86_feature_detected!("sse4.1")

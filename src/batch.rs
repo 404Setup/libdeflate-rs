@@ -15,10 +15,10 @@ impl BatchCompressor {
         inputs
             .par_iter()
             .map_init(
-                || (Compressor::new(self.level), Vec::new()),
-                |(compressor, buffer), &input| {
+                || Compressor::new(self.level),
+                |compressor, &input| {
                     let bound = Compressor::deflate_compress_bound(input.len());
-                    buffer.clear();
+                    let mut buffer = Vec::new();
                     if buffer.try_reserve_exact(bound).is_err() {
                         return Vec::new();
                     }
@@ -31,7 +31,7 @@ impl BatchCompressor {
                         unsafe {
                             buffer.set_len(size);
                         }
-                        std::mem::take(buffer)
+                        buffer
                     } else {
                         Vec::new()
                     }

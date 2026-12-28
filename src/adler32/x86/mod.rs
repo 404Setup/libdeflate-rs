@@ -6,6 +6,10 @@ use core::arch::x86_64::*;
 pub(super) const BLOCK_SIZE: usize = 4096;
 /// Largest multiple of 64 below zlib's NMAX (5552); safe against u32 overflow for all 0xFF input.
 pub(super) const AVX_BLOCK_SIZE: usize = 5504;
+/// Safe block sizes when accumulating per-lane `v_s2` and `v_s1_sums` separately in `u32`
+/// and summing horizontally in `u64` (keeps `v_s1_sums <= 534M << u32::MAX`).
+pub(super) const VNNI_AVX2_BLOCK_SIZE: usize = 32768;
+pub(super) const VNNI_AVX512_BLOCK_SIZE: usize = 65536;
 
 macro_rules! adler32_chunk8 {
     ($s1:expr, $s2:expr, $ptr:expr, $len:expr) => {
@@ -117,6 +121,27 @@ pub(super) unsafe fn hsum_epi32_avx2(v: __m256i) -> u32 {
     hsum_epi32_sse2(v128)
 }
 
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn hsum_epi32_avx2_u64(v: __m256i) -> u64 {
+    let lo = _mm256_castsi256_si128(v);
+    let hi = _mm256_extracti128_si256(v, 1);
+    let zero = _mm_setzero_si128();
+    let sum64_lo = _mm_add_epi64(_mm_unpacklo_epi32(lo, zero), _mm_unpackhi_epi32(lo, zero));
+    let sum64_hi = _mm_add_epi64(_mm_unpacklo_epi32(hi, zero), _mm_unpackhi_epi32(hi, zero));
+    let sum64 = _mm_add_epi64(sum64_lo, sum64_hi);
+    let sum = _mm_add_epi64(sum64, _mm_srli_si128(sum64, 8));
+    #[cfg(target_arch = "x86_64")]
+    {
+        _mm_cvtsi128_si64(sum) as u64
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        let mut out = [0u64; 2];
+        _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, sum);
+        out[0]
+    }
+}
+
 mod avx2;
 mod avx512;
 mod sse2;
@@ -170,11 +195,12 @@ mod tests {
 
     #[test]
     fn test_adler32_x86_kernels_all_alignments() {
-        let data: Vec<u8> = (0..10_000).map(|i| (i * 31 + 17) as u8).collect();
-        let ff = vec![0xFFu8; 10_000];
+        let data: Vec<u8> = (0..70_000).map(|i| (i * 31 + 17) as u8).collect();
+        let ff = vec![0xFFu8; 70_000];
         let lengths = [
             0, 1, 4, 8, 12, 15, 16, 17, 20, 24, 31, 32, 33, 47, 48, 63, 64, 80, 95, 127, 128, 144,
-            256, 272, 2048, 2049, 2064, 4096, 4112, 4127, 5504, 5536, 8200,
+            256, 272, 2048, 2049, 2064, 4096, 4112, 4127, 5504, 5536, 8200, 32768, 32831, 65536,
+            65600,
         ];
         for seed in [0u32, 1, 0xFFFF_FFFF] {
             for (name, buf) in [("pattern", &data), ("ff", &ff)] {

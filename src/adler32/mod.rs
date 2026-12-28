@@ -1,7 +1,8 @@
 use std::cmp::min;
 
 pub(crate) const DIVISOR: u32 = 65521;
-const MAX_CHUNK_LEN: usize = 4096;
+/// Largest chunk length guaranteeing `u32` overflow-free Adler-32 accumulation (zlib's NMAX).
+const MAX_CHUNK_LEN: usize = 5552;
 
 /// Computes `x % 65521` exactly for any `u32` without integer division.
 /// Uses `65536 ≡ 15 (mod 65521)`.
@@ -9,11 +10,16 @@ const MAX_CHUNK_LEN: usize = 4096;
 pub(crate) fn reduce_mod_65521(mut x: u32) -> u32 {
     x = (x & 0xFFFF) + (x >> 16) * 15;
     x = (x & 0xFFFF) + (x >> 16) * 15;
-    if x >= DIVISOR {
-        x - DIVISOR
-    } else {
-        x
-    }
+    if x >= DIVISOR { x - DIVISOR } else { x }
+}
+
+/// Computes `x % 65521` exactly for any `x < (1 << 55)` without integer division.
+/// Uses `65536 ≡ 15` and `65536^2 ≡ 225 (mod 65521)`.
+#[inline(always)]
+pub(crate) fn reduce_mod_65521_u64(x: u64) -> u32 {
+    let t = (x & 0xFFFF) + ((x >> 16) & 0xFFFF) * 15 + (x >> 32) * 225;
+    debug_assert!(t <= u32::MAX as u64);
+    reduce_mod_65521(t as u32)
 }
 
 #[inline]
@@ -125,6 +131,7 @@ mod arm;
 mod wasm;
 
 #[inline]
+#[allow(clippy::needless_return)]
 pub fn adler32(adler: u32, slice: &[u8]) -> u32 {
     // Fast path when SIMD features are statically guaranteed (e.g. target-cpu=native).
     #[cfg(all(
@@ -265,6 +272,25 @@ mod tests {
             u32::MAX,
         ] {
             assert_eq!(reduce_mod_65521(x), x % DIVISOR, "x={x}");
+        }
+    }
+
+    #[test]
+    fn test_reduce_mod_65521_u64_edge_values() {
+        for x in [
+            0u64,
+            1,
+            65520,
+            65521,
+            u32::MAX as u64,
+            (u32::MAX as u64) + 1,
+            552_400_000_000,
+            (1u64 << 40) - 1,
+            (1u64 << 48) - 1,
+            (1u64 << 54) - 1,
+            (1u64 << 55) - 1,
+        ] {
+            assert_eq!(reduce_mod_65521_u64(x), (x % DIVISOR as u64) as u32, "x={x}");
         }
     }
 }

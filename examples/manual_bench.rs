@@ -21,16 +21,19 @@ fn main() {
 
     let start = Instant::now();
     let iterations = 2000;
-    let mut total_bytes = 0;
+    let mut total_compressed_bytes = 0usize;
     for _ in 0..iterations {
-        let size = compressor
-            .compress_deflate_into(&data, &mut out_buf)
+        let compressed_size = compressor
+            .compress_deflate_into(std::hint::black_box(&data), &mut out_buf)
             .unwrap();
-        total_bytes += size;
+        total_compressed_bytes += compressed_size;
     }
     let duration = start.elapsed();
 
-    println!("Compressed {} iterations of {} bytes", iterations, size);
+    println!(
+        "Compressed {} iterations of {} bytes (total output: {} bytes)",
+        iterations, size, total_compressed_bytes
+    );
     println!("Total time: {:?}", duration);
     println!(
         "Throughput: {:.2} GiB/s",

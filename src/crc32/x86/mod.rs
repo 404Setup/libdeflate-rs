@@ -34,6 +34,7 @@ pub(super) unsafe fn finalize_crc128(
     res
 }
 
+#[allow(dead_code)]
 #[target_feature(enable = "pclmulqdq", enable = "sse4.1")]
 pub unsafe fn crc32_x86_pclmulqdq(crc: u32, p: &[u8]) -> u32 {
     let mut len = p.len();

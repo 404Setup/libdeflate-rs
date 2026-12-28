@@ -208,9 +208,11 @@ pub(super) fn get_offset_slot(offset: usize) -> usize {
     }
 }
 
-/// Conservative upper bound in bits for encoding `processed` bytes as stored DEFLATE block(s),
-/// allowing up to 7 bits of alignment padding before the first block header.
+/// Exact cost in bits for encoding `processed` bytes as stored DEFLATE block(s)
+/// starting at bit offset `bit_offset` within the output stream.
 #[inline(always)]
-pub(super) fn uncompressed_block_cost(processed: usize) -> usize {
-    (processed * 8) + processed.div_ceil(65535).max(1) * 40 + 7
+pub(super) fn uncompressed_block_cost_at(processed: usize, bit_offset: usize) -> usize {
+    let first_pad = (8 - ((bit_offset + 3) & 7)) & 7;
+    let num_blocks = processed.div_ceil(65535).max(1);
+    (processed * 8) + (num_blocks - 1) * 40 + 35 + first_pad
 }

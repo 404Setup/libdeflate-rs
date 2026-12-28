@@ -108,6 +108,7 @@ mod arm;
 mod x86;
 
 #[inline]
+#[allow(clippy::needless_return)]
 pub fn crc32(crc: u32, slice: &[u8]) -> u32 {
     // Fast path when hardware CRC features are statically guaranteed (e.g. target-cpu=native).
     #[cfg(all(
@@ -158,7 +159,7 @@ pub fn crc32(crc: u32, slice: &[u8]) -> u32 {
         target_feature = "sse4.1"
     ))]
     {
-        unsafe { !x86::crc32_x86_pclmulqdq(!crc, slice) }
+        return unsafe { !x86::crc32_x86_pclmulqdq(!crc, slice) };
     }
 
     #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
