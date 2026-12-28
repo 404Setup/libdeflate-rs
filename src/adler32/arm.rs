@@ -1,7 +1,22 @@
 #[cfg(target_arch = "aarch64")]
 use core::arch::aarch64::*;
 
-const DIVISOR: u32 = 65521;
+#[cfg(target_arch = "aarch64")]
+use crate::adler32::reduce_mod_65521;
+
+#[cfg(target_arch = "aarch64")]
+const MULTS_U16: [u16; 64] = [
+    64, 63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 42, 41,
+    40, 39, 38, 37, 36, 35, 34, 33, 32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17,
+    16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1,
+];
+
+#[cfg(target_arch = "aarch64")]
+const MULTS_U8: [u8; 64] = [
+    64, 63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 42, 41,
+    40, 39, 38, 37, 36, 35, 34, 33, 32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17,
+    16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1,
+];
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
@@ -10,54 +25,40 @@ pub unsafe fn adler32_arm_neon(adler: u32, p: &[u8]) -> u32 {
     let mut s2 = adler >> 16;
     let mut data = p;
 
-    let mults: [u16; 64] = [
-        64, 63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 42,
-        41, 40, 39, 38, 37, 36, 35, 34, 33, 32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19,
-        18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1,
-    ];
-
     let mults_v = [
-        vld1q_u16(mults.as_ptr().add(0)),
-        vld1q_u16(mults.as_ptr().add(8)),
-        vld1q_u16(mults.as_ptr().add(16)),
-        vld1q_u16(mults.as_ptr().add(24)),
-        vld1q_u16(mults.as_ptr().add(32)),
-        vld1q_u16(mults.as_ptr().add(40)),
-        vld1q_u16(mults.as_ptr().add(48)),
-        vld1q_u16(mults.as_ptr().add(56)),
+        vld1q_u16(MULTS_U16.as_ptr()),
+        vld1q_u16(MULTS_U16.as_ptr().add(8)),
+        vld1q_u16(MULTS_U16.as_ptr().add(16)),
+        vld1q_u16(MULTS_U16.as_ptr().add(24)),
+        vld1q_u16(MULTS_U16.as_ptr().add(32)),
+        vld1q_u16(MULTS_U16.as_ptr().add(40)),
+        vld1q_u16(MULTS_U16.as_ptr().add(48)),
+        vld1q_u16(MULTS_U16.as_ptr().add(56)),
     ];
 
-    while data.len() > 0 {
+    while data.len() >= 64 {
         let n = std::cmp::min(data.len(), 5504) & !63;
-        if n == 0 {
-            break;
-        }
 
-        s2 = ((s2 as u64 + s1 as u64 * n as u64) % DIVISOR as u64) as u32;
+        s2 = reduce_mod_65521(s2 + s1 * n as u32);
 
         let mut v_s1 = vdupq_n_u32(0);
         let mut v_s2 = vdupq_n_u32(0);
-
         let mut v_byte_sums = [vdupq_n_u16(0); 8];
 
         let mut chunk_n = n;
         while chunk_n >= 64 {
-            let data_a = vld1q_u8(data.as_ptr().add(0));
+            let data_a = vld1q_u8(data.as_ptr());
             let data_b = vld1q_u8(data.as_ptr().add(16));
             let data_c = vld1q_u8(data.as_ptr().add(32));
             let data_d = vld1q_u8(data.as_ptr().add(48));
 
             v_s2 = vaddq_u32(v_s2, v_s1);
 
-            // Optimization: Break dependency chain for v_s1 accumulation.
-            // Instead of accumulating pairwise sums serially (4x), we compute them in two parallel
-            // branches and then combine. This allows better instruction-level parallelism.
+            // Break dependency chain for v_s1 accumulation with two parallel pairwise chains.
             let tmp_a = vpaddlq_u8(data_a);
             let tmp_c = vpaddlq_u8(data_c);
-
             let tmp_ab = vpadalq_u8(tmp_a, data_b);
             let tmp_cd = vpadalq_u8(tmp_c, data_d);
-
             let tmp = vaddq_u16(tmp_ab, tmp_cd);
 
             v_byte_sums[0] = vaddw_u8(v_byte_sums[0], vget_low_u8(data_a));
@@ -81,19 +82,16 @@ pub unsafe fn adler32_arm_neon(adler: u32, p: &[u8]) -> u32 {
             v_s2 = vmlal_high_u16(v_s2, v_byte_sums[i], mults_v[i]);
         }
 
-        s1 += vaddvq_u32(v_s1);
-        s2 = ((s2 as u64 + vaddvq_u32(v_s2) as u64) % DIVISOR as u64) as u32;
-
-        s1 %= DIVISOR;
-        s2 %= DIVISOR;
+        s1 = reduce_mod_65521(s1 + vaddvq_u32(v_s1));
+        s2 = reduce_mod_65521(s2 + vaddvq_u32(v_s2));
     }
 
     for &b in data {
         s1 += b as u32;
-        s2 = ((s2 as u64 + s1 as u64) % DIVISOR as u64) as u32;
+        s2 += s1;
     }
 
-    (s2 % DIVISOR) << 16 | (s1 % DIVISOR)
+    (reduce_mod_65521(s2) << 16) | reduce_mod_65521(s1)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -103,27 +101,18 @@ pub unsafe fn adler32_arm_neon_dotprod(adler: u32, p: &[u8]) -> u32 {
     let mut s2 = adler >> 16;
     let mut data = p;
 
-    let mults: [u8; 64] = [
-        64, 63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 42,
-        41, 40, 39, 38, 37, 36, 35, 34, 33, 32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19,
-        18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1,
-    ];
-
     let mults_v = [
-        vld1q_u8(mults.as_ptr().add(0)),
-        vld1q_u8(mults.as_ptr().add(16)),
-        vld1q_u8(mults.as_ptr().add(32)),
-        vld1q_u8(mults.as_ptr().add(48)),
+        vld1q_u8(MULTS_U8.as_ptr()),
+        vld1q_u8(MULTS_U8.as_ptr().add(16)),
+        vld1q_u8(MULTS_U8.as_ptr().add(32)),
+        vld1q_u8(MULTS_U8.as_ptr().add(48)),
     ];
     let ones = vdupq_n_u8(1);
 
-    while data.len() > 0 {
+    while data.len() >= 64 {
         let n = std::cmp::min(data.len(), 5504) & !63;
-        if n == 0 {
-            break;
-        }
 
-        s2 = ((s2 as u64 + s1 as u64 * n as u64) % DIVISOR as u64) as u32;
+        s2 = reduce_mod_65521(s2 + s1 * n as u32);
 
         let mut v_s1_a = vdupq_n_u32(0);
         let mut v_s1_b = vdupq_n_u32(0);
@@ -140,7 +129,7 @@ pub unsafe fn adler32_arm_neon_dotprod(adler: u32, p: &[u8]) -> u32 {
 
         let mut chunk_n = n;
         while chunk_n >= 64 {
-            let data_a = vld1q_u8(data.as_ptr().add(0));
+            let data_a = vld1q_u8(data.as_ptr());
             let data_b = vld1q_u8(data.as_ptr().add(16));
             let data_c = vld1q_u8(data.as_ptr().add(32));
             let data_d = vld1q_u8(data.as_ptr().add(48));
@@ -174,17 +163,14 @@ pub unsafe fn adler32_arm_neon_dotprod(adler: u32, p: &[u8]) -> u32 {
 
         v_s2 = vaddq_u32(v_s2, vshlq_n_u32(v_s1_sums, 6));
 
-        s1 += vaddvq_u32(v_s1);
-        s2 = ((s2 as u64 + vaddvq_u32(v_s2) as u64) % DIVISOR as u64) as u32;
-
-        s1 %= DIVISOR;
-        s2 %= DIVISOR;
+        s1 = reduce_mod_65521(s1 + vaddvq_u32(v_s1));
+        s2 = reduce_mod_65521(s2 + vaddvq_u32(v_s2));
     }
 
     for &b in data {
         s1 += b as u32;
-        s2 = ((s2 as u64 + s1 as u64) % DIVISOR as u64) as u32;
+        s2 += s1;
     }
 
-    (s2 % DIVISOR) << 16 | (s1 % DIVISOR)
+    (reduce_mod_65521(s2) << 16) | reduce_mod_65521(s1)
 }

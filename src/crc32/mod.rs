@@ -1,5 +1,4 @@
 use crate::crc32_tables::{CRC32_SLICE1_TABLE, CRC32_SLICE8_TABLE};
-use std::sync::OnceLock;
 
 pub fn crc32_slice1(mut crc: u32, p: &[u8]) -> u32 {
     for &b in p {
@@ -108,42 +107,112 @@ mod arm;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod x86;
 
-type Crc32Fn = unsafe fn(u32, &[u8]) -> u32;
-
 #[inline]
 pub fn crc32(crc: u32, slice: &[u8]) -> u32 {
-    static IMPL: OnceLock<Crc32Fn> = OnceLock::new();
-    let func = IMPL.get_or_init(|| {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        {
-            #[cfg(target_arch = "x86_64")]
-            if is_x86_feature_detected!("avx512f")
-                && is_x86_feature_detected!("avx512bw")
-                && is_x86_feature_detected!("avx512vl")
-                && is_x86_feature_detected!("vpclmulqdq")
+    // Fast path when hardware CRC features are statically guaranteed (e.g. target-cpu=native).
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vl",
+        target_feature = "vpclmulqdq"
+    ))]
+    {
+        return unsafe { !x86::crc32_x86_vpclmulqdq_avx512_vl512(!crc, slice) };
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vl",
+            target_feature = "vpclmulqdq"
+        )),
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq",
+        target_feature = "pclmulqdq",
+        target_feature = "sse4.1"
+    ))]
+    {
+        return unsafe { !x86::crc32_x86_vpclmulqdq_avx2(!crc, slice) };
+    }
+
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        not(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vl",
+            target_feature = "vpclmulqdq"
+        )),
+        not(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "vpclmulqdq",
+            target_feature = "pclmulqdq",
+            target_feature = "sse4.1"
+        )),
+        target_feature = "pclmulqdq",
+        target_feature = "sse4.1"
+    ))]
+    {
+        unsafe { !x86::crc32_x86_pclmulqdq(!crc, slice) }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+    {
+        return unsafe { !arm::crc32_arm(!crc, slice) };
+    }
+
+    #[cfg(not(any(
+        all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            target_feature = "pclmulqdq",
+            target_feature = "sse4.1"
+        ),
+        all(target_arch = "aarch64", target_feature = "crc")
+    )))]
+    {
+        type Crc32Fn = unsafe fn(u32, &[u8]) -> u32;
+        static IMPL: std::sync::OnceLock<Crc32Fn> = std::sync::OnceLock::new();
+        let func = IMPL.get_or_init(|| {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             {
-                return x86::crc32_x86_vpclmulqdq_avx512_vl512;
-            }
+                #[cfg(target_arch = "x86_64")]
+                if is_x86_feature_detected!("avx512f")
+                    && is_x86_feature_detected!("avx512bw")
+                    && is_x86_feature_detected!("avx512vl")
+                    && is_x86_feature_detected!("vpclmulqdq")
+                {
+                    return x86::crc32_x86_vpclmulqdq_avx512_vl512;
+                }
 
-            #[cfg(target_arch = "x86_64")]
-            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("vpclmulqdq") {
-                return x86::crc32_x86_vpclmulqdq_avx2;
-            }
+                #[cfg(target_arch = "x86_64")]
+                if is_x86_feature_detected!("avx2")
+                    && is_x86_feature_detected!("vpclmulqdq")
+                    && is_x86_feature_detected!("pclmulqdq")
+                    && is_x86_feature_detected!("sse4.1")
+                {
+                    return x86::crc32_x86_vpclmulqdq_avx2;
+                }
 
-            if is_x86_feature_detected!("pclmulqdq") && is_x86_feature_detected!("sse4.1") {
-                return x86::crc32_x86_pclmulqdq;
+                if is_x86_feature_detected!("pclmulqdq") && is_x86_feature_detected!("sse4.1") {
+                    return x86::crc32_x86_pclmulqdq;
+                }
             }
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            if std::arch::is_aarch64_feature_detected!("crc") {
-                return arm::crc32_arm;
+            #[cfg(target_arch = "aarch64")]
+            {
+                if std::arch::is_aarch64_feature_detected!("crc") {
+                    return arm::crc32_arm;
+                }
             }
-        }
-        crc32_slice8
-    });
+            crc32_slice8
+        });
 
-    unsafe { !func(!crc, slice) }
+        unsafe { !func(!crc, slice) }
+    }
 }
 
 #[cfg(test)]
@@ -160,13 +229,6 @@ mod tests {
     #[test]
     fn test_crc32_slice1_basic() {
         let data = b"Hello, World!";
-        // The standard CRC32 of "Hello, World!" is 0xEC4AC3D0.
-        // Our internal functions (crc32_slice1/8) expect/return !crc.
-        // So we expect !0xEC4AC3D0 = 0x13B53C2F.
-        // Wait, let's check the verify_crc.rs output.
-        // Basic test passed: 0xE33E8552
-        // That was !crc32(0, "Hello, World!")?
-        // Let's re-verify.
         let res = crc32_slice1(0xFFFFFFFF, data);
         assert_eq!(res ^ 0xFFFFFFFF, 0xEC4AC3D0);
     }

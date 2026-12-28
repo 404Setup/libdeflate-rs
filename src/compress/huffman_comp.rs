@@ -11,9 +11,9 @@ fn sort_symbols(num_syms: usize, freqs: &[u32], lens: &mut [u8], symout: &mut [u
         counters[min(freqs[sym] as usize, num_syms - 1)] += 1;
     }
     let mut current_pos = 0;
-    for i in 1..num_syms {
-        let count = counters[i];
-        counters[i] = current_pos;
+    for slot in counters.iter_mut().take(num_syms).skip(1) {
+        let count = *slot;
+        *slot = current_pos;
         current_pos += count;
     }
     let num_used_syms = current_pos as usize;
@@ -27,7 +27,12 @@ fn sort_symbols(num_syms: usize, freqs: &[u32], lens: &mut [u8], symout: &mut [u
             lens[sym] = 0;
         }
     }
-    let heap_start = counters[num_syms - 2] as usize;
+    debug_assert!((2..=DEFLATE_MAX_NUM_SYMS).contains(&num_syms));
+    let heap_start = if num_syms >= 3 {
+        counters[num_syms - 2] as usize
+    } else {
+        0
+    };
     let heap_end = counters[num_syms - 1] as usize;
     if heap_end > heap_start {
         symout[heap_start..heap_end].sort_unstable();
@@ -67,9 +72,7 @@ fn compute_length_counts(
     len_counts: &mut [u32],
     max_codeword_len: usize,
 ) {
-    for l in 0..=max_codeword_len {
-        len_counts[l] = 0;
-    }
+    len_counts[..=max_codeword_len].fill(0);
     len_counts[1] = 2;
     a[root_idx] &= SYMBOL_MASK;
     for node in (0..root_idx).rev() {

@@ -19,7 +19,7 @@ impl BatchCompressor {
                 |(compressor, buffer), &input| {
                     let bound = Compressor::deflate_compress_bound(input.len());
                     buffer.clear();
-                    if buffer.try_reserve(bound).is_err() {
+                    if buffer.try_reserve_exact(bound).is_err() {
                         return Vec::new();
                     }
                     let buf_slice = &mut buffer.spare_capacity_mut()[..bound];
@@ -65,7 +65,7 @@ impl BatchDecompressor {
                 |(decompressor, buffer), (i, &input)| {
                     let &max_size = max_out_sizes.get(i)?;
                     buffer.clear();
-                    buffer.try_reserve(max_size).ok()?;
+                    buffer.try_reserve_exact(max_size).ok()?;
                     let buf_slice = &mut buffer.spare_capacity_mut()[..max_size];
 
                     let (res, _, size) =

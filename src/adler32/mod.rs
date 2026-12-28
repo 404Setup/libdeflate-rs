@@ -1,8 +1,20 @@
 use std::cmp::min;
-use std::sync::OnceLock;
 
-const DIVISOR: u32 = 65521;
+pub(crate) const DIVISOR: u32 = 65521;
 const MAX_CHUNK_LEN: usize = 4096;
+
+/// Computes `x % 65521` exactly for any `u32` without integer division.
+/// Uses `65536 ≡ 15 (mod 65521)`.
+#[inline(always)]
+pub(crate) fn reduce_mod_65521(mut x: u32) -> u32 {
+    x = (x & 0xFFFF) + (x >> 16) * 15;
+    x = (x & 0xFFFF) + (x >> 16) * 15;
+    if x >= DIVISOR {
+        x - DIVISOR
+    } else {
+        x
+    }
+}
 
 #[inline]
 fn adler32_chunk(s1: &mut u32, s2: &mut u32, p: &[u8]) {
@@ -13,7 +25,7 @@ fn adler32_chunk(s1: &mut u32, s2: &mut u32, p: &[u8]) {
     let mut len = p.len();
 
     while len >= 16 {
-        let b0 = unsafe { *ptr.add(0) as u32 };
+        let b0 = unsafe { *ptr as u32 };
         let b1 = unsafe { *ptr.add(1) as u32 };
         let b2 = unsafe { *ptr.add(2) as u32 };
         let b3 = unsafe { *ptr.add(3) as u32 };
@@ -58,7 +70,7 @@ fn adler32_chunk(s1: &mut u32, s2: &mut u32, p: &[u8]) {
     }
 
     while len >= 4 {
-        let b0 = unsafe { *ptr.add(0) as u32 };
+        let b0 = unsafe { *ptr as u32 };
         let b1 = unsafe { *ptr.add(1) as u32 };
         let b2 = unsafe { *ptr.add(2) as u32 };
         let b3 = unsafe { *ptr.add(3) as u32 };
@@ -82,8 +94,8 @@ fn adler32_chunk(s1: &mut u32, s2: &mut u32, p: &[u8]) {
         len -= 1;
     }
 
-    *s1 = s1_local % DIVISOR;
-    *s2 = s2_local % DIVISOR;
+    *s1 = reduce_mod_65521(s1_local);
+    *s2 = reduce_mod_65521(s2_local);
 }
 
 pub fn adler32_generic(adler: u32, mut buffer: &[u8]) -> u32 {
@@ -100,7 +112,7 @@ pub fn adler32_generic(adler: u32, mut buffer: &[u8]) -> u32 {
         adler32_chunk(&mut s1, &mut s2, chunk);
     }
 
-    (s2 % DIVISOR) << 16 | (s1 % DIVISOR)
+    (reduce_mod_65521(s2) << 16) | reduce_mod_65521(s1)
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -109,44 +121,127 @@ mod x86;
 #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
 mod arm;
 
-type Adler32Fn = unsafe fn(u32, &[u8]) -> u32;
-
 #[inline]
 pub fn adler32(adler: u32, slice: &[u8]) -> u32 {
-    static IMPL: OnceLock<Adler32Fn> = OnceLock::new();
-    let func = IMPL.get_or_init(|| {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        {
-            if is_x86_feature_detected!("avx512vl")
-                && is_x86_feature_detected!("avx512vnni")
-                && is_x86_feature_detected!("avx512bw")
-                && is_x86_feature_detected!("avx512f")
+    // Fast path when SIMD features are statically guaranteed (e.g. target-cpu=native).
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "avx512vl",
+        target_feature = "avx512vnni",
+        target_feature = "avx512bw",
+        target_feature = "avx512f"
+    ))]
+    {
+        return unsafe { x86::adler32_x86_avx512_vnni(adler, slice) };
+    }
+
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        not(all(
+            target_feature = "avx512vl",
+            target_feature = "avx512vnni",
+            target_feature = "avx512bw",
+            target_feature = "avx512f"
+        )),
+        target_feature = "avx2",
+        target_feature = "avxvnni"
+    ))]
+    {
+        return unsafe { x86::adler32_x86_avx2_vnni(adler, slice) };
+    }
+
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        not(all(
+            target_feature = "avx512vl",
+            target_feature = "avx512vnni",
+            target_feature = "avx512bw",
+            target_feature = "avx512f"
+        )),
+        not(all(target_feature = "avx2", target_feature = "avxvnni")),
+        target_feature = "avx2"
+    ))]
+    {
+        unsafe { x86::adler32_x86_avx2(adler, slice) }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+    {
+        return unsafe { arm::adler32_arm_neon_dotprod(adler, slice) };
+    }
+
+    #[cfg(not(any(
+        all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            target_feature = "avx2"
+        ),
+        all(target_arch = "aarch64", target_feature = "dotprod")
+    )))]
+    {
+        type Adler32Fn = unsafe fn(u32, &[u8]) -> u32;
+        static IMPL: std::sync::OnceLock<Adler32Fn> = std::sync::OnceLock::new();
+        let func = IMPL.get_or_init(|| {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             {
-                return x86::adler32_x86_avx512_vnni;
+                if is_x86_feature_detected!("avx512vl")
+                    && is_x86_feature_detected!("avx512vnni")
+                    && is_x86_feature_detected!("avx512bw")
+                    && is_x86_feature_detected!("avx512f")
+                {
+                    return x86::adler32_x86_avx512_vnni;
+                }
+                if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("avxvnni") {
+                    return x86::adler32_x86_avx2_vnni;
+                }
+                if is_x86_feature_detected!("avx2") {
+                    return x86::adler32_x86_avx2;
+                }
+                if is_x86_feature_detected!("sse2") {
+                    return x86::adler32_x86_sse2;
+                }
             }
-            if is_x86_feature_detected!("avxvnni") {
-                return x86::adler32_x86_avx2_vnni;
+
+            #[cfg(target_arch = "aarch64")]
+            {
+                if std::arch::is_aarch64_feature_detected!("dotprod") {
+                    return arm::adler32_arm_neon_dotprod;
+                }
+                if std::arch::is_aarch64_feature_detected!("neon") {
+                    return arm::adler32_arm_neon;
+                }
             }
-            if is_x86_feature_detected!("avx2") {
-                return x86::adler32_x86_avx2;
-            }
-            if is_x86_feature_detected!("sse2") {
-                return x86::adler32_x86_sse2;
-            }
+
+            adler32_generic
+        });
+
+        unsafe { func(adler, slice) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_reduce_mod_65521_edge_values() {
+        for x in [
+            0u32,
+            1,
+            65520,
+            65521,
+            65522,
+            65535,
+            65536,
+            131041,
+            131042,
+            1_048_560,
+            15 * 65536 + 65535,
+            16 * 65536 - 1,
+            u32::MAX / 2,
+            u32::MAX - 1,
+            u32::MAX,
+        ] {
+            assert_eq!(reduce_mod_65521(x), x % DIVISOR, "x={x}");
         }
-
-        #[cfg(target_arch = "aarch64")]
-        {
-            if std::arch::is_aarch64_feature_detected!("dotprod") {
-                return arm::adler32_arm_neon_dotprod;
-            }
-            if std::arch::is_aarch64_feature_detected!("neon") {
-                return arm::adler32_arm_neon;
-            }
-        }
-
-        adler32_generic
-    });
-
-    unsafe { func(adler, slice) }
+    }
 }

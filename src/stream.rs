@@ -1,8 +1,39 @@
-use crate::compress::{CompressResult, Compressor};
+use crate::compress::{CompressResult, Compressor, FlushMode};
 use crate::decompress::{DecompressResult, Decompressor, DecompressorState};
 use rayon::prelude::*;
 use std::cmp::min;
 use std::io::{self, Read, Write};
+
+fn compress_chunk_into(
+    compressor: &mut Compressor,
+    chunk: &[u8],
+    output: &mut Vec<u8>,
+    mode: FlushMode,
+) -> io::Result<()> {
+    let mut bound = Compressor::deflate_compress_bound(chunk.len());
+    if mode != FlushMode::Finish {
+        bound = bound.saturating_add(5);
+    }
+    output.clear();
+    if output.capacity() < bound {
+        output
+            .try_reserve_exact(bound - output.capacity())
+            .map_err(io::Error::other)?;
+    }
+
+    let out_uninit = &mut output.spare_capacity_mut()[..bound];
+    let (res, size, _) = compressor.compress(chunk, out_uninit, mode);
+    if res == CompressResult::Success {
+        assert!(size <= bound);
+        // SAFETY: compression succeeded and initialized the first `size` bytes.
+        unsafe {
+            output.set_len(size);
+        }
+        Ok(())
+    } else {
+        Err(io::Error::other("Compression failed"))
+    }
+}
 
 /// A streaming encoder that compresses data using the DEFLATE algorithm.
 ///
@@ -37,8 +68,12 @@ impl<W: Write + Send> DeflateEncoder<W> {
 
     /// Limits buffered input bytes. A size of zero is treated as one byte.
     pub fn with_buffer_size(mut self, size: usize) -> Self {
-        self.buffer_size = size.max(1);
-        self.buffer.reserve(size);
+        let target = size.max(1);
+        self.buffer_size = target;
+        // Shrink unused default allocation without eagerly allocating for huge requested limits.
+        if self.buffer.is_empty() && target < self.buffer.capacity() {
+            self.buffer = Vec::with_capacity(target);
+        }
         self
     }
 
@@ -63,7 +98,9 @@ impl<W: Write + Send> DeflateEncoder<W> {
                 .reserve(num_chunks - self.output_buffers.len());
             let bound = Compressor::deflate_compress_bound(chunk_size) + 5;
             while self.output_buffers.len() < num_chunks {
-                self.output_buffers.push(Vec::with_capacity(bound));
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(bound).map_err(io::Error::other)?;
+                self.output_buffers.push(buf);
             }
         }
 
@@ -73,37 +110,17 @@ impl<W: Write + Send> DeflateEncoder<W> {
             .zip(self.output_buffers.par_iter_mut())
             .enumerate()
             .try_for_each(|(i, ((chunk, compressor), output))| -> io::Result<()> {
-                let mut bound = Compressor::deflate_compress_bound(chunk.len());
-                if !(final_block && i == num_chunks - 1) {
-                    bound += 5;
-                }
-                output.clear();
-                if output.capacity() < bound {
-                    output.try_reserve(bound).map_err(io::Error::other)?;
-                }
-
                 let mode = if final_block && i == num_chunks - 1 {
-                    crate::compress::FlushMode::Finish
+                    FlushMode::Finish
                 } else {
-                    crate::compress::FlushMode::Sync
+                    FlushMode::Sync
                 };
-                let out_uninit = &mut output.spare_capacity_mut()[..bound];
-                let (res, size, _) = compressor.compress(chunk, out_uninit, mode);
-                if res == CompressResult::Success {
-                    assert!(size <= bound);
-                    // SAFETY: compression succeeded and initialized the first `size` bytes.
-                    unsafe {
-                        output.set_len(size);
-                    }
-                    Ok(())
-                } else {
-                    Err(io::Error::other("Compression failed"))
-                }
+                compress_chunk_into(compressor, chunk, output, mode)
             })?;
 
         if let Some(writer) = &mut self.writer {
-            for i in 0..num_chunks {
-                writer.write_all(&self.output_buffers[i])?;
+            for output in self.output_buffers.iter().take(num_chunks) {
+                writer.write_all(output)?;
             }
         }
         Ok(())
@@ -130,39 +147,22 @@ impl<W: Write + Send> DeflateEncoder<W> {
             self.compressors.push(Compressor::new(self.level));
         }
         if self.output_buffers.is_empty() {
-            let bound = Compressor::deflate_compress_bound(self.buffer.len()) + 5;
-            self.output_buffers.push(Vec::with_capacity(bound));
-        }
-
-        let compressor = &mut self.compressors[0];
-        let output = &mut self.output_buffers[0];
-        let mut bound = Compressor::deflate_compress_bound(self.buffer.len());
-        if !final_block {
-            bound += 5;
-        }
-        output.clear();
-        if output.capacity() < bound {
-            output.try_reserve(bound).map_err(io::Error::other)?;
+            self.output_buffers.push(Vec::new());
         }
 
         let mode = if final_block {
-            crate::compress::FlushMode::Finish
+            FlushMode::Finish
         } else {
-            crate::compress::FlushMode::Sync
+            FlushMode::Sync
         };
-        let out_uninit = &mut output.spare_capacity_mut()[..bound];
-        let (res, size, _) = compressor.compress(&self.buffer, out_uninit, mode);
-        if res == CompressResult::Success {
-            assert!(size <= bound);
-            // SAFETY: compression succeeded and initialized the first `size` bytes.
-            unsafe {
-                output.set_len(size);
-            }
-            if let Some(writer) = &mut self.writer {
-                writer.write_all(&output[..size])?;
-            }
-        } else {
-            return Err(io::Error::other("Compression failed"));
+        compress_chunk_into(
+            &mut self.compressors[0],
+            &self.buffer,
+            &mut self.output_buffers[0],
+            mode,
+        )?;
+        if let Some(writer) = &mut self.writer {
+            writer.write_all(&self.output_buffers[0])?;
         }
         Ok(())
     }
@@ -203,7 +203,7 @@ impl<W: Write + Send> DeflateEncoder<W> {
         self.flush_buffer(true)?;
         self.writer
             .take()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "encoder already finished"))
+            .ok_or_else(|| io::Error::other("encoder already finished"))
     }
 }
 
@@ -313,6 +313,10 @@ impl<R: Read> Read for DeflateDecoder<R> {
                     io::ErrorKind::InvalidData,
                     "deflate decompression failed",
                 ));
+            }
+            if res == DecompressResult::InsufficientSpace && self.read_pos == self.write_pos {
+                self.failed = true;
+                return Err(io::Error::other("deflate output window full"));
             }
             self.done = self.decompressor.state == DecompressorState::Done;
             if self.read_pos < self.write_pos || self.done {

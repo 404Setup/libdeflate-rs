@@ -19,6 +19,7 @@ impl<'a> Bitstream<'a> {
 
     #[inline(always)]
     pub fn write_bits(&mut self, bits: u32, count: u32) -> bool {
+        debug_assert!(count <= 32);
         if count == 0 {
             return true;
         }
@@ -28,7 +29,9 @@ impl<'a> Bitstream<'a> {
 
     /// Writes up to 32 bits without checking count or masking bits.
     ///
-    /// * `count` must be > 0.
+    /// # Safety
+    ///
+    /// * `count` must be `> 0` and `<= 32`.
     /// * `bits` must not have any bits set above `count`.
     #[inline(always)]
     pub unsafe fn write_bits_upto_32(&mut self, bits: u32, count: u32) -> bool {
@@ -37,7 +40,9 @@ impl<'a> Bitstream<'a> {
 
     /// Writes bits assuming sufficient buffer space (at least 8 bytes at current `out_idx`).
     ///
-    /// * `count` must be > 0.
+    /// # Safety
+    ///
+    /// * `count` must be `> 0` and `<= 32`.
     /// * `bits` must not have any bits set above `count`.
     /// * `self.out_idx + 8 <= self.output.len()`.
     #[inline(always)]
@@ -66,7 +71,9 @@ impl<'a> Bitstream<'a> {
 
     /// Writes up to 60 bits assuming sufficient buffer space (at least 8 bytes at current `out_idx`).
     ///
-    /// * `count` must be > 0 and <= 60.
+    /// # Safety
+    ///
+    /// * `count` must be `> 0` and `<= 60`.
     /// * `bits` must not have any bits set above `count`.
     /// * `self.out_idx + 8 <= self.output.len()`.
     #[inline(always)]
@@ -108,7 +115,9 @@ impl<'a> Bitstream<'a> {
 
     /// Writes bits without checking count or masking bits.
     ///
-    /// * `count` must be > 0.
+    /// # Safety
+    ///
+    /// * `count` must be `> 0` and `<= 32`.
     /// * `bits` must not have any bits set above `count` (i.e., `bits & !((1 << count) - 1) == 0`).
     #[inline(always)]
     pub unsafe fn write_bits_unchecked(&mut self, bits: u32, count: u32) -> bool {
