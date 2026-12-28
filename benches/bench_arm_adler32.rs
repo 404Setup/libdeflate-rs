@@ -1,4 +1,6 @@
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+#[cfg(target_arch = "aarch64")]
+use criterion::black_box;
+use criterion::{Criterion, criterion_group, criterion_main};
 
 #[cfg(target_arch = "aarch64")]
 use libdeflate::adler32::adler32;

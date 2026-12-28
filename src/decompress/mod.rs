@@ -1,5 +1,15 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 mod block;
+#[cfg(any(
+    test,
+    not(all(
+        target_arch = "x86_64",
+        target_feature = "bmi2",
+        target_feature = "ssse3",
+        target_feature = "sse4.1"
+    ))
+))]
+mod fast;
 mod huffman;
 mod tables;
 
@@ -168,14 +178,7 @@ impl Decompressor {
                 }
             }
 
-            self.reset_stream_state();
-            let mut out_idx = 0;
-            let mut res =
-                unsafe { self.decompress_streaming_ptr(input, out_ptr, out_len, &mut out_idx) };
-            if res.0 == DecompressResult::Success {
-                // Whole prefetched bytes after the final block belong to the caller.
-                res.1 -= (self.bitsleft / 8) as usize;
-            }
+            let res = unsafe { fast::decompress_fast_ptr(self, input, out_ptr, out_len) };
             self.reset_stream_state();
             res
         }

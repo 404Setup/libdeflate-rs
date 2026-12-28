@@ -440,33 +440,34 @@ unsafe fn decompress_offset_28(out_next: *mut u8, src: *const u8, v0: __m128i, l
 
 #[target_feature(enable = "bmi2,ssse3,sse4.1")]
 unsafe fn decompress_offset_30(out_next: *mut u8, src: *const u8, v0: __m128i, length: usize) {
-    let v_align = _mm_loadu_si128(src.add(14) as *const __m128i);
-    let v1 = _mm_alignr_epi8::<2>(v0, v_align);
-    let v0_sh = _mm_srli_si128::<2>(v0);
-    let v2 = _mm_alignr_epi8::<2>(v1, v0);
-    let v3 = _mm_alignr_epi8::<2>(v0_sh, v1);
-    let v4 = _mm_alignr_epi8::<4>(v1, v0);
-    let v5 = _mm_alignr_epi8::<4>(v0_sh, v1);
-    let v6 = _mm_alignr_epi8::<6>(v1, v0);
-    let v7 = _mm_alignr_epi8::<6>(v0_sh, v1);
-    let v8 = _mm_alignr_epi8::<8>(v1, v0);
-    let v9 = _mm_alignr_epi8::<8>(v0_sh, v1);
-    let v10 = _mm_alignr_epi8::<10>(v1, v0);
-    let v11 = _mm_alignr_epi8::<10>(v0_sh, v1);
-    let v12 = _mm_alignr_epi8::<12>(v1, v0);
-    let v13 = _mm_alignr_epi8::<12>(v0_sh, v1);
-    let v14 = v_align;
+    let mut v_prev = _mm_alignr_epi8::<2>(v0, _mm_loadu_si128(src.add(14) as *const __m128i));
+    let mut v_cur = _mm_alignr_epi8::<2>(v_prev, v0);
     let mut copied = 16;
-    store_cycle_loop_and_tail!(
-        out_next,
-        src,
-        copied,
-        length,
-        240,
-        [
-            v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v0
-        ]
-    );
+
+    // Stream 64 bytes per iteration with only 4 live XMM registers (avoids spilling past 16).
+    while copied + 64 <= length {
+        let n0 = _mm_alignr_epi8::<2>(v_cur, v_prev);
+        let n1 = _mm_alignr_epi8::<2>(n0, v_cur);
+        let n2 = _mm_alignr_epi8::<2>(n1, n0);
+        let n3 = _mm_alignr_epi8::<2>(n2, n1);
+        _mm_storeu_si128(out_next.add(copied) as *mut __m128i, v_prev);
+        _mm_storeu_si128(out_next.add(copied + 16) as *mut __m128i, v_cur);
+        _mm_storeu_si128(out_next.add(copied + 32) as *mut __m128i, n0);
+        _mm_storeu_si128(out_next.add(copied + 48) as *mut __m128i, n1);
+        v_prev = n2;
+        v_cur = n3;
+        copied += 64;
+    }
+    while copied + 16 <= length {
+        _mm_storeu_si128(out_next.add(copied) as *mut __m128i, v_prev);
+        let next = _mm_alignr_epi8::<2>(v_cur, v_prev);
+        v_prev = v_cur;
+        v_cur = next;
+        copied += 16;
+    }
+    if copied < length {
+        std::ptr::copy_nonoverlapping(src.add(copied), out_next.add(copied), length - copied);
+    }
 }
 
 #[target_feature(enable = "bmi2,ssse3,sse4.1")]
@@ -481,28 +482,6 @@ unsafe fn decompress_offset_32(out_next: *mut u8, src: *const u8, v0: __m128i, l
         copied += 64;
     }
     store_cycle_loop_and_tail!(out_next, src, copied, length, 32, [v1, v0]);
-}
-
-#[target_feature(enable = "bmi2,ssse3,sse4.1")]
-unsafe fn decompress_offset_36(out_next: *mut u8, src: *const u8, v0: __m128i, length: usize) {
-    let v_part = _mm_loadu_si128(src.add(20) as *const __m128i);
-    let v1 = _mm_loadu_si128(src.add(16) as *const __m128i);
-    let v2 = _mm_alignr_epi8::<12>(v0, v_part);
-    let v3 = _mm_alignr_epi8::<12>(v1, v0);
-    let v4 = _mm_alignr_epi8::<8>(v0, v_part);
-    let v5 = _mm_alignr_epi8::<8>(v1, v0);
-    let v6 = _mm_alignr_epi8::<4>(v0, v_part);
-    let v7 = _mm_alignr_epi8::<4>(v1, v0);
-    let v8 = v_part;
-    let mut copied = 16;
-    store_cycle_loop_and_tail!(
-        out_next,
-        src,
-        copied,
-        length,
-        144,
-        [v1, v2, v3, v4, v5, v6, v7, v8, v0]
-    );
 }
 
 #[target_feature(enable = "bmi2,ssse3,sse4.1")]
@@ -558,32 +537,6 @@ unsafe fn decompress_offset_48(out_next: *mut u8, src: *const u8, v0: __m128i, l
 }
 
 #[target_feature(enable = "bmi2,ssse3,sse4.1")]
-unsafe fn decompress_offset_52(out_next: *mut u8, src: *const u8, v0: __m128i, length: usize) {
-    let v1 = _mm_loadu_si128(src.add(16) as *const __m128i);
-    let v2 = _mm_loadu_si128(src.add(32) as *const __m128i);
-    let v_tail = _mm_loadu_si128(src.add(36) as *const __m128i);
-    let v3 = _mm_alignr_epi8::<12>(v0, v_tail);
-    let v4 = _mm_alignr_epi8::<12>(v1, v0);
-    let v5 = _mm_alignr_epi8::<12>(v2, v1);
-    let v6 = _mm_alignr_epi8::<12>(v3, v2);
-    let v7 = _mm_alignr_epi8::<12>(v4, v3);
-    let v8 = _mm_alignr_epi8::<12>(v5, v4);
-    let v9 = _mm_alignr_epi8::<12>(v6, v5);
-    let v10 = _mm_alignr_epi8::<12>(v7, v6);
-    let v11 = _mm_alignr_epi8::<12>(v8, v7);
-    let v12 = _mm_alignr_epi8::<12>(v9, v8);
-    let mut copied = 16;
-    store_cycle_loop_and_tail!(
-        out_next,
-        src,
-        copied,
-        length,
-        208,
-        [v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v0]
-    );
-}
-
-#[target_feature(enable = "bmi2,ssse3,sse4.1")]
 unsafe fn decompress_offset_56(out_next: *mut u8, src: *const u8, v0: __m128i, length: usize) {
     let v1 = _mm_loadu_si128(src.add(16) as *const __m128i);
     let v2 = _mm_loadu_si128(src.add(32) as *const __m128i);
@@ -600,36 +553,6 @@ unsafe fn decompress_offset_56(out_next: *mut u8, src: *const u8, v0: __m128i, l
         length,
         112,
         [v1, v2, v3, v4, v5, v6, v0]
-    );
-}
-
-#[target_feature(enable = "bmi2,ssse3,sse4.1")]
-unsafe fn decompress_offset_60(out_next: *mut u8, src: *const u8, v0: __m128i, length: usize) {
-    let v1 = _mm_loadu_si128(src.add(16) as *const __m128i);
-    let v2 = _mm_loadu_si128(src.add(32) as *const __m128i);
-    let v_safe = _mm_loadu_si128(src.add(44) as *const __m128i);
-    let v3 = _mm_alignr_epi8::<4>(v0, v_safe);
-    let v4 = _mm_alignr_epi8::<4>(v1, v0);
-    let v5 = _mm_alignr_epi8::<4>(v2, v1);
-    let v6 = _mm_alignr_epi8::<4>(v3, v2);
-    let v7 = _mm_alignr_epi8::<4>(v4, v3);
-    let v8 = _mm_alignr_epi8::<4>(v5, v4);
-    let v9 = _mm_alignr_epi8::<4>(v6, v5);
-    let v10 = _mm_alignr_epi8::<4>(v7, v6);
-    let v11 = _mm_alignr_epi8::<4>(v8, v7);
-    let v12 = _mm_alignr_epi8::<4>(v9, v8);
-    let v13 = _mm_alignr_epi8::<4>(v10, v9);
-    let v14 = _mm_alignr_epi8::<4>(v11, v10);
-    let mut copied = 16;
-    store_cycle_loop_and_tail!(
-        out_next,
-        src,
-        copied,
-        length,
-        240,
-        [
-            v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v0
-        ]
     );
 }
 
@@ -682,7 +605,7 @@ pub(super) unsafe fn copy_match_offset_ge_16(
         33 => decompress_offset_cycle3::<15>(out_next, src, v, length),
         34 => decompress_offset_cycle3::<14>(out_next, src, v, length),
         35 => decompress_offset_cycle3::<13>(out_next, src, v, length),
-        36 => decompress_offset_36(out_next, src, v, length),
+        36 => decompress_offset_cycle3::<12>(out_next, src, v, length),
         37 => decompress_offset_cycle3::<11>(out_next, src, v, length),
         38 => decompress_offset_cycle3::<10>(out_next, src, v, length),
         39 => decompress_offset_cycle3::<9>(out_next, src, v, length),
@@ -698,7 +621,7 @@ pub(super) unsafe fn copy_match_offset_ge_16(
         49 => decompress_offset_cycle4::<15>(out_next, src, v, length),
         50 => decompress_offset_cycle4::<14>(out_next, src, v, length),
         51 => decompress_offset_cycle4::<13>(out_next, src, v, length),
-        52 => decompress_offset_52(out_next, src, v, length),
+        52 => decompress_offset_cycle4::<12>(out_next, src, v, length),
         53 => decompress_offset_cycle4::<11>(out_next, src, v, length),
         54 => decompress_offset_cycle4::<10>(out_next, src, v, length),
         55 => decompress_offset_cycle4::<9>(out_next, src, v, length),
@@ -706,7 +629,7 @@ pub(super) unsafe fn copy_match_offset_ge_16(
         57 => decompress_offset_cycle4::<7>(out_next, src, v, length),
         58 => decompress_offset_cycle4::<6>(out_next, src, v, length),
         59 => decompress_offset_cycle4::<5>(out_next, src, v, length),
-        60 => decompress_offset_60(out_next, src, v, length),
+        60 => decompress_offset_cycle4::<4>(out_next, src, v, length),
         61 => decompress_offset_cycle4::<3>(out_next, src, v, length),
         62 => decompress_offset_cycle4::<2>(out_next, src, v, length),
         63 => decompress_offset_cycle4::<1>(out_next, src, v, length),

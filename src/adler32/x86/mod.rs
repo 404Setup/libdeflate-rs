@@ -120,13 +120,16 @@ pub(super) unsafe fn hsum_epi32_avx2(v: __m256i) -> u32 {
 mod avx2;
 mod avx512;
 mod sse2;
+mod ssse3;
 
 #[allow(unused_imports)]
 pub use self::avx2::{adler32_x86_avx2, adler32_x86_avx2_vnni};
 #[allow(unused_imports)]
-pub use self::avx512::adler32_x86_avx512_vnni;
+pub use self::avx512::{adler32_x86_avx512_bw, adler32_x86_avx512_vnni};
 #[allow(unused_imports)]
 pub use self::sse2::adler32_x86_sse2;
+#[allow(unused_imports)]
+pub use self::ssse3::adler32_x86_ssse3;
 
 #[cfg(test)]
 mod tests {
@@ -171,44 +174,61 @@ mod tests {
         let ff = vec![0xFFu8; 10_000];
         let lengths = [
             0, 1, 4, 8, 12, 15, 16, 17, 20, 24, 31, 32, 33, 47, 48, 63, 64, 80, 95, 127, 128, 144,
-            256, 272, 2048, 2049, 2064, 4096, 4112, 4127, 8200,
+            256, 272, 2048, 2049, 2064, 4096, 4112, 4127, 5504, 5536, 8200,
         ];
-        for (name, buf) in [("pattern", &data), ("ff", &ff)] {
-            for align in [0, 1, 7, 16, 31, 32, 48, 63] {
-                for &len in &lengths {
-                    let s = &buf[align..align + len];
-                    let expected = adler32_generic(1, s);
-                    if is_x86_feature_detected!("sse2") {
-                        assert_eq!(
-                            unsafe { adler32_x86_sse2(1, s) },
-                            expected,
-                            "sse2 {name} align={align} len={len}"
-                        );
-                    }
-                    if is_x86_feature_detected!("avx2") {
-                        assert_eq!(
-                            unsafe { adler32_x86_avx2(1, s) },
-                            expected,
-                            "avx2 {name} align={align} len={len}"
-                        );
-                    }
-                    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("avxvnni") {
-                        assert_eq!(
-                            unsafe { adler32_x86_avx2_vnni(1, s) },
-                            expected,
-                            "avx2_vnni {name} align={align} len={len}"
-                        );
-                    }
-                    if is_x86_feature_detected!("avx512vl")
-                        && is_x86_feature_detected!("avx512vnni")
-                        && is_x86_feature_detected!("avx512bw")
-                        && is_x86_feature_detected!("avx512f")
-                    {
-                        assert_eq!(
-                            unsafe { adler32_x86_avx512_vnni(1, s) },
-                            expected,
-                            "avx512_vnni {name} align={align} len={len}"
-                        );
+        for seed in [0u32, 1, 0xFFFF_FFFF] {
+            for (name, buf) in [("pattern", &data), ("ff", &ff)] {
+                for align in [0, 1, 7, 16, 31, 32, 48, 63] {
+                    for &len in &lengths {
+                        let s = &buf[align..align + len];
+                        let expected = adler32_generic(seed, s);
+                        if is_x86_feature_detected!("sse2") {
+                            assert_eq!(
+                                unsafe { adler32_x86_sse2(seed, s) },
+                                expected,
+                                "sse2 {name} seed={seed:#x} align={align} len={len}"
+                            );
+                        }
+                        if is_x86_feature_detected!("ssse3") {
+                            assert_eq!(
+                                unsafe { adler32_x86_ssse3(seed, s) },
+                                expected,
+                                "ssse3 {name} seed={seed:#x} align={align} len={len}"
+                            );
+                        }
+                        if is_x86_feature_detected!("avx2") {
+                            assert_eq!(
+                                unsafe { adler32_x86_avx2(seed, s) },
+                                expected,
+                                "avx2 {name} seed={seed:#x} align={align} len={len}"
+                            );
+                        }
+                        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("avxvnni") {
+                            assert_eq!(
+                                unsafe { adler32_x86_avx2_vnni(seed, s) },
+                                expected,
+                                "avx2_vnni {name} seed={seed:#x} align={align} len={len}"
+                            );
+                        }
+                        if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw")
+                        {
+                            assert_eq!(
+                                unsafe { adler32_x86_avx512_bw(seed, s) },
+                                expected,
+                                "avx512_bw {name} seed={seed:#x} align={align} len={len}"
+                            );
+                        }
+                        if is_x86_feature_detected!("avx512vl")
+                            && is_x86_feature_detected!("avx512vnni")
+                            && is_x86_feature_detected!("avx512bw")
+                            && is_x86_feature_detected!("avx512f")
+                        {
+                            assert_eq!(
+                                unsafe { adler32_x86_avx512_vnni(seed, s) },
+                                expected,
+                                "avx512_vnni {name} seed={seed:#x} align={align} len={len}"
+                            );
+                        }
                     }
                 }
             }

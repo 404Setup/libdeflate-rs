@@ -633,7 +633,7 @@ impl Compressor {
                     misses = 0;
                     let off_slot = get_offset_slot(offset);
                     let len_slot = get_length_slot(len);
-                    static_bits += if len_slot < 24 { 7 } else { 8 }
+                    static_bits += if len_slot < 23 { 7 } else { 8 }
                         + LENGTH_EXTRA_BITS_TABLE[len_slot] as usize
                         + 5
                         + OFFSET_EXTRA_BITS_TABLE[off_slot] as usize;
@@ -677,7 +677,7 @@ impl Compressor {
                     misses = 0;
                     let off_slot = get_offset_slot(offset);
                     let len_slot = get_length_slot(len);
-                    static_bits += if len_slot < 24 { 7 } else { 8 }
+                    static_bits += if len_slot < 23 { 7 } else { 8 }
                         + LENGTH_EXTRA_BITS_TABLE[len_slot] as usize
                         + 5
                         + OFFSET_EXTRA_BITS_TABLE[off_slot] as usize;

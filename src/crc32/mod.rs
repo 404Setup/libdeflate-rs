@@ -102,7 +102,7 @@ pub fn crc32_slice8(mut crc: u32, p: &[u8]) -> u32 {
     crc
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", test))]
 mod arm;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod x86;
@@ -244,6 +244,31 @@ mod tests {
             let r1_init = crc32_slice1(0x12345678, &data);
             let r8_init = crc32_slice8(0x12345678, &data);
             assert_eq!(r1_init, r8_init, "Mismatch with initial CRC at size {}", i);
+        }
+    }
+
+    #[test]
+    fn test_arm_crc32_shift_combine() {
+        let zeros = [0u8; arm::ARM_CRC_STRIPE];
+        for seed in [0u32, 1, 0x1234_5678, 0xDEAD_BEEF, 0xFFFF_FFFF] {
+            assert_eq!(
+                arm::shift_crc_1024(seed),
+                crc32_slice1(seed, &zeros),
+                "shift_crc_1024 mismatch for seed={seed:#x}"
+            );
+        }
+        let data: Vec<u8> = (0..arm::ARM_CRC_BLOCK)
+            .map(|i| (i.wrapping_mul(37) ^ (i >> 3)) as u8)
+            .collect();
+        for init in [0u32, 0xFFFF_FFFF, 0x89AB_CDEF] {
+            let c0 = crc32_slice8(init, &data[0..1024]);
+            let c1 = crc32_slice8(0, &data[1024..2048]);
+            let c2 = crc32_slice8(0, &data[2048..3072]);
+            let c3 = crc32_slice8(0, &data[3072..4096]);
+            let mut combined = arm::shift_crc_1024(c0) ^ c1;
+            combined = arm::shift_crc_1024(combined) ^ c2;
+            combined = arm::shift_crc_1024(combined) ^ c3;
+            assert_eq!(combined, crc32_slice8(init, &data));
         }
     }
 }

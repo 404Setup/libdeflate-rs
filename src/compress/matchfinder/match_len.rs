@@ -457,39 +457,41 @@ pub(super) unsafe fn match_len_neon(a: *const u8, b: *const u8, max_len: usize) 
     while len + 32 <= max_len {
         let xor0 = veorq_u8(vld1q_u8(a.add(len)), vld1q_u8(b.add(len)));
         let xor1 = veorq_u8(vld1q_u8(a.add(len + 16)), vld1q_u8(b.add(len + 16)));
-        let xor_combined = vorrq_u8(xor0, xor1);
+        let c64 = vreinterpretq_u64_u8(vorrq_u8(xor0, xor1));
 
-        if vmaxvq_u32(vreinterpretq_u32_u8(xor_combined)) == 0 {
+        if (vgetq_lane_u64::<0>(c64) | vgetq_lane_u64::<1>(c64)) == 0 {
             len += 32;
             continue;
         }
-        let (xor_vec, base) = if vmaxvq_u32(vreinterpretq_u32_u8(xor0)) != 0 {
-            (xor0, len)
-        } else {
-            (xor1, len + 16)
-        };
-        let xor64 = vreinterpretq_u64_u8(xor_vec);
-        let low = vgetq_lane_u64::<0>(xor64);
-        if low == 0 {
-            let high = vgetq_lane_u64::<1>(xor64);
-            return base + 8 + (high.to_le().trailing_zeros() as usize >> 3);
+        let x0 = vreinterpretq_u64_u8(xor0);
+        let lo0 = vgetq_lane_u64::<0>(x0);
+        if lo0 != 0 {
+            return len + (lo0.to_le().trailing_zeros() as usize >> 3);
         }
-        return base + (low.to_le().trailing_zeros() as usize >> 3);
+        let hi0 = vgetq_lane_u64::<1>(x0);
+        if hi0 != 0 {
+            return len + 8 + (hi0.to_le().trailing_zeros() as usize >> 3);
+        }
+        let x1 = vreinterpretq_u64_u8(xor1);
+        let lo1 = vgetq_lane_u64::<0>(x1);
+        if lo1 != 0 {
+            return len + 16 + (lo1.to_le().trailing_zeros() as usize >> 3);
+        }
+        let hi1 = vgetq_lane_u64::<1>(x1);
+        return len + 24 + (hi1.to_le().trailing_zeros() as usize >> 3);
     }
 
     if len + 16 <= max_len {
-        let xor = veorq_u8(vld1q_u8(a.add(len)), vld1q_u8(b.add(len)));
-        if vmaxvq_u32(vreinterpretq_u32_u8(xor)) == 0 {
-            len += 16;
-        } else {
-            let xor64 = vreinterpretq_u64_u8(xor);
-            let low = vgetq_lane_u64::<0>(xor64);
-            if low == 0 {
-                let high = vgetq_lane_u64::<1>(xor64);
-                return len + 8 + (high.to_le().trailing_zeros() as usize >> 3);
-            }
+        let xor = vreinterpretq_u64_u8(veorq_u8(vld1q_u8(a.add(len)), vld1q_u8(b.add(len))));
+        let low = vgetq_lane_u64::<0>(xor);
+        if low != 0 {
             return len + (low.to_le().trailing_zeros() as usize >> 3);
         }
+        let high = vgetq_lane_u64::<1>(xor);
+        if high != 0 {
+            return len + 8 + (high.to_le().trailing_zeros() as usize >> 3);
+        }
+        len += 16;
     }
 
     len + match_len_sw(a.add(len), b.add(len), max_len - len)

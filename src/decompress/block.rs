@@ -9,7 +9,7 @@ use std::cmp::min;
 /// `out_next - offset .. out_next` must be initialized and `out_next .. out_next + length`
 /// must be valid for writes.
 #[inline(always)]
-unsafe fn copy_match_scalar(out_next: *mut u8, offset: usize, length: usize) {
+pub(super) unsafe fn copy_match_scalar(out_next: *mut u8, offset: usize, length: usize) {
     unsafe {
         let src = out_next.sub(offset);
         if offset >= length {
@@ -31,8 +31,9 @@ unsafe fn copy_match_scalar(out_next: *mut u8, offset: usize, length: usize) {
                     std::ptr::write_unaligned(out_next.add(i) as *mut u64, pattern);
                     i += 8;
                 }
+                let pat_bytes = pattern.to_ne_bytes();
                 while i < length {
-                    *out_next.add(i) = (pattern >> ((i & 7) * 8)) as u8;
+                    *out_next.add(i) = pat_bytes[i & 7];
                     i += 1;
                 }
             } else {
@@ -140,9 +141,19 @@ impl Decompressor {
                 entry = self.offset_decode_table
                     [subtable_idx + ((self.bitbuf as usize) & ((1 << subtable_bits) - 1))];
                 if entry & HUFFDEC_EXCEPTIONAL != 0 {
+                    let needed = entry & 0xFF;
+                    if self.bitsleft < needed {
+                        (*in_idx, self.bitbuf, self.bitsleft) = checkpoint;
+                        return Err(DecompressResult::ShortInput);
+                    }
                     return Err(DecompressResult::BadData);
                 }
             } else {
+                let needed = entry & 0xFF;
+                if self.bitsleft < needed {
+                    (*in_idx, self.bitbuf, self.bitsleft) = checkpoint;
+                    return Err(DecompressResult::ShortInput);
+                }
                 return Err(DecompressResult::BadData);
             }
         }
@@ -357,9 +368,19 @@ impl Decompressor {
                             self.bitsleft -= eob_bits;
                             return DecompressResult::Success;
                         }
+                        let needed = entry & 0xFF;
+                        if self.bitsleft < needed {
+                            (*in_idx, self.bitbuf, self.bitsleft) = checkpoint;
+                            return DecompressResult::ShortInput;
+                        }
                         return DecompressResult::BadData;
                     }
                 } else {
+                    let needed = entry & 0xFF;
+                    if self.bitsleft < needed {
+                        (*in_idx, self.bitbuf, self.bitsleft) = checkpoint;
+                        return DecompressResult::ShortInput;
+                    }
                     return DecompressResult::BadData;
                 }
             }

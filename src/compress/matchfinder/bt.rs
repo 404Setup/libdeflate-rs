@@ -37,6 +37,7 @@ struct AllMatchesVisitor<'a> {
 impl MatchVisitor for AllMatchesVisitor<'_> {
     #[inline(always)]
     fn on_hash3_match(&mut self, len: usize, offset: usize) {
+        self.best_len = len;
         self.matches.push((len as u16, offset as u16));
     }
 
@@ -114,15 +115,15 @@ impl BtMatchFinder {
         }
 
         let src = data.as_ptr().add(pos);
-        let val = src.cast::<u32>().read_unaligned();
-        let h3 = ((val.to_le() & 0xFFFFFF).wrapping_mul(0x1E35A7BD) >> 17) as usize;
+        let val = src.cast::<u32>().read_unaligned().to_le();
+        let h3 = ((val & 0xFFFFFF).wrapping_mul(0x1E35A7BD) >> 17) as usize;
         let h4 = (val.wrapping_mul(0x1E35A7BD) >> 16) as usize;
 
         let abs_pos = self.base_offset + pos;
-        let cur_node_3 = (*self.hash3_tab.get_unchecked(h3))[0];
-        (*self.hash3_tab.get_unchecked_mut(h3))[0] = abs_pos as i32;
-        let cur_node_3_2 = (*self.hash3_tab.get_unchecked(h3))[1];
-        (*self.hash3_tab.get_unchecked_mut(h3))[1] = cur_node_3;
+        let h3_entry = self.hash3_tab.get_unchecked_mut(h3);
+        let cur_node_3 = h3_entry[0];
+        let cur_node_3_2 = h3_entry[1];
+        *h3_entry = [abs_pos as i32, cur_node_3];
 
         let min_valid_pos = self
             .base_offset
@@ -151,58 +152,55 @@ impl BtMatchFinder {
         let mut cur_node = *self.hash4_tab.get_unchecked(h4);
         *self.hash4_tab.get_unchecked_mut(h4) = abs_pos as i32;
 
+        let child_base = self.child_tab.as_mut_ptr().cast::<i32>();
         let child_idx = abs_pos & (MATCHFINDER_WINDOW_SIZE - 1);
-        if cur_node < min_valid_pos {
-            *self.child_tab.get_unchecked_mut(child_idx) = [-1, -1];
+        let root_ptr = child_base.add(child_idx * 2);
+        if cur_node < min_valid_pos || max_depth == 0 {
+            *root_ptr = -1;
+            *root_ptr.add(1) = -1;
             return visitor;
         }
 
         let mut depth_remaining = max_depth;
-        let mut pending_lt_node = child_idx;
-        let mut pending_lt_child = 0;
-        let mut pending_gt_node = child_idx;
-        let mut pending_gt_child = 1;
+        let mut pending_lt = root_ptr;
+        let mut pending_gt = root_ptr.add(1);
         let max_len_clamped = min(max_len, data.len() - pos);
+        let stop_len = min(nice_len, max_len_clamped);
 
         loop {
             let p_abs = cur_node as usize;
-            let p_child_idx = p_abs & (MATCHFINDER_WINDOW_SIZE - 1);
+            let p_ptr = child_base.add((p_abs & (MATCHFINDER_WINDOW_SIZE - 1)) * 2);
             let match_ptr = data.as_ptr().add(p_abs - self.base_offset);
 
             let len = match_len_fast::<M>(match_ptr, src, max_len_clamped, 0);
             visitor.on_match(len, abs_pos - p_abs);
 
-            if len >= nice_len || len == max_len_clamped {
-                let children = *self.child_tab.get_unchecked(p_child_idx);
-                (*self.child_tab.get_unchecked_mut(pending_lt_node))[pending_lt_child] =
-                    children[0];
-                (*self.child_tab.get_unchecked_mut(pending_gt_node))[pending_gt_child] =
-                    children[1];
+            if len >= stop_len {
+                *pending_lt = *p_ptr;
+                *pending_gt = *p_ptr.add(1);
                 return visitor;
             }
 
             if *match_ptr.add(len) < *src.add(len) {
-                (*self.child_tab.get_unchecked_mut(pending_lt_node))[pending_lt_child] = cur_node;
-                pending_lt_node = p_child_idx;
-                pending_lt_child = 1;
-                cur_node = (*self.child_tab.get_unchecked(p_child_idx))[1];
+                *pending_lt = cur_node;
+                pending_lt = p_ptr.add(1);
+                cur_node = *pending_lt;
             } else {
-                (*self.child_tab.get_unchecked_mut(pending_gt_node))[pending_gt_child] = cur_node;
-                pending_gt_node = p_child_idx;
-                pending_gt_child = 0;
-                cur_node = (*self.child_tab.get_unchecked(p_child_idx))[0];
+                *pending_gt = cur_node;
+                pending_gt = p_ptr;
+                cur_node = *pending_gt;
             }
 
             if cur_node < min_valid_pos {
-                (*self.child_tab.get_unchecked_mut(pending_lt_node))[pending_lt_child] = -1;
-                (*self.child_tab.get_unchecked_mut(pending_gt_node))[pending_gt_child] = -1;
+                *pending_lt = -1;
+                *pending_gt = -1;
                 return visitor;
             }
 
             depth_remaining -= 1;
             if depth_remaining == 0 {
-                (*self.child_tab.get_unchecked_mut(pending_lt_node))[pending_lt_child] = -1;
-                (*self.child_tab.get_unchecked_mut(pending_gt_node))[pending_gt_child] = -1;
+                *pending_lt = -1;
+                *pending_gt = -1;
                 return visitor;
             }
         }
@@ -291,7 +289,7 @@ impl BtMatchFinder {
         matches.clear();
         let visitor = AllMatchesVisitor {
             matches,
-            best_len: 3,
+            best_len: 2,
         };
         let visitor = dispatch_match_len!(self.match_len, M => unsafe {
             self.advance_one_byte_generic::<M, _>(
@@ -307,6 +305,72 @@ impl BtMatchFinder {
             (len as usize, offset as usize)
         } else {
             (0, 0)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bt_max_depth_zero_and_varying_nice_len() {
+        let mut bt = BtMatchFinder::new();
+        let data = b"abcdefghijklmnop_abcdefghijklmnop_abcdefghijklmnop";
+        bt.prepare(data.len());
+        assert_eq!(bt.find_match(data, 0, 0, 258), (0, 0));
+        let (len, off) = bt.find_match(data, 17, 0, 258);
+        assert_eq!((len, off), (3, 17));
+
+        // Lower nice_len mid-stream and then raise it again; full match length must remain sound.
+        let mut bt2 = BtMatchFinder::new();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ!");
+        buf.extend_from_slice(b"ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ?");
+        buf.extend_from_slice(b"ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ@");
+        bt2.prepare(buf.len());
+        assert_eq!(bt2.find_match(&buf, 0, 32, 258), (0, 0));
+        let (l1, o1) = bt2.find_match(&buf, 33, 32, 8);
+        assert!(l1 >= 8 && o1 == 33);
+        let (l2, o2) = bt2.find_match(&buf, 66, 32, 258);
+        assert_eq!((l2, o2), (32, 33));
+        bt2.reset();
+    }
+
+    #[test]
+    fn test_bt_find_matches_dedups_hash3_and_hash4_len3() {
+        // Find two 4-byte prefixes whose first 3 bytes match, 4th differs, and h4 collides.
+        let h4 = |b: [u8; 4]| (u32::from_le_bytes(b).wrapping_mul(0x1E35A7BD) >> 16) as usize;
+        let base = [b'a', b'b', b'c', 0u8];
+        let base_h4 = h4(base);
+        let mut collide = None;
+        for d in 1u8..=255 {
+            if h4([b'a', b'b', b'c', d]) == base_h4 {
+                collide = Some([b'a', b'b', b'c', d]);
+                break;
+            }
+        }
+        // Always test the collision case when one exists (and otherwise test distinct len-3 match).
+        let mut bt = BtMatchFinder::new();
+        let mut matches = Vec::new();
+        if let Some(c) = collide {
+            let mut data = Vec::new();
+            data.extend_from_slice(&base);
+            data.extend_from_slice(b"____");
+            data.extend_from_slice(&c);
+            data.extend_from_slice(b"____");
+            bt.prepare(data.len());
+            bt.find_match(&data, 0, 32, 258);
+            let (best_len, best_off) = bt.find_matches(&data, 8, 32, 258, &mut matches);
+            assert_eq!((best_len, best_off), (3, 8));
+            assert_eq!(matches, vec![(3, 8)]);
+        } else {
+            let data = b"abcX____abcY____";
+            bt.prepare(data.len());
+            bt.find_match(data, 0, 32, 258);
+            let (best_len, best_off) = bt.find_matches(data, 8, 32, 258, &mut matches);
+            assert_eq!((best_len, best_off), (3, 8));
+            assert_eq!(matches, vec![(3, 8)]);
         }
     }
 }

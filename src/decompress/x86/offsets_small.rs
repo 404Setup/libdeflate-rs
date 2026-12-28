@@ -41,6 +41,45 @@ unsafe fn load_init_9_to_15(src: *const u8, offset: usize) -> __m128i {
     _mm_set_epi64x(high, low)
 }
 
+#[inline(always)]
+unsafe fn write_vec_tail(dst: *mut u8, v: __m128i, rem: usize) {
+    debug_assert!(rem > 0 && rem < 16);
+    if rem >= 8 {
+        let lo = _mm_cvtsi128_si64(v) as u64;
+        (dst as *mut u64).write_unaligned(lo);
+        let tail = _mm_srli_si128::<8>(v);
+        let r = rem - 8;
+        if r >= 4 {
+            let hi = _mm_cvtsi128_si64(tail) as u64;
+            (dst.add(8) as *mut u32).write_unaligned(hi as u32);
+            (dst.add(rem - 4) as *mut u32).write_unaligned((hi >> ((r - 4) * 8)) as u32);
+        } else if r > 0 {
+            let hi = _mm_cvtsi128_si32(tail) as u32;
+            if r >= 2 {
+                (dst.add(8) as *mut u16).write_unaligned(hi as u16);
+                if r == 3 {
+                    *dst.add(10) = (hi >> 16) as u8;
+                }
+            } else {
+                *dst.add(8) = hi as u8;
+            }
+        }
+    } else {
+        let lo = _mm_cvtsi128_si64(v) as u64;
+        if rem >= 4 {
+            (dst as *mut u32).write_unaligned(lo as u32);
+            (dst.add(rem - 4) as *mut u32).write_unaligned((lo >> ((rem - 4) * 8)) as u32);
+        } else if rem >= 2 {
+            (dst as *mut u16).write_unaligned(lo as u16);
+            if rem == 3 {
+                *dst.add(2) = (lo >> 16) as u8;
+            }
+        } else {
+            *dst = lo as u8;
+        }
+    }
+}
+
 macro_rules! decompress_offset_rotated_lt8 {
     (
         fn_name: $fn_name:ident,
@@ -85,9 +124,7 @@ macro_rules! decompress_offset_rotated_lt8 {
             }
 
             if $copied_u < length {
-                let mut tmp = [0u8; 16];
-                _mm_storeu_si128(tmp.as_mut_ptr() as *mut __m128i, $v_pat_u);
-                std::ptr::copy_nonoverlapping(tmp.as_ptr(), $out_u.add($copied_u), length - $copied_u);
+                write_vec_tail($out_u.add($copied_u), $v_pat_u, length - $copied_u);
             }
         }
     }
@@ -119,9 +156,7 @@ macro_rules! decompress_offset_simple_9_to_15 {
             }
 
             if copied < length {
-                let mut tmp = [0u8; 16];
-                _mm_storeu_si128(tmp.as_mut_ptr() as *mut __m128i, v_pat);
-                std::ptr::copy_nonoverlapping(tmp.as_ptr(), out_next.add(copied), length - copied);
+                write_vec_tail(out_next.add(copied), v_pat, length - copied);
             }
         }
     }
@@ -174,14 +209,8 @@ pub(super) unsafe fn decompress_fill_pattern(
         _mm_storeu_si128(out_next.add(i) as *mut __m128i, v_pattern);
         i += 16;
     }
-    let pattern = _mm_cvtsi128_si64(v_pattern) as u64;
-    while i + 8 <= length {
-        std::ptr::write_unaligned(out_next.add(i) as *mut u64, pattern);
-        i += 8;
-    }
-    while i < length {
-        *out_next.add(i) = (pattern >> ((i & 7) * 8)) as u8;
-        i += 1;
+    if i < length {
+        write_vec_tail(out_next.add(i), v_pattern, length - i);
     }
 }
 
@@ -259,30 +288,37 @@ decompress_offset_rotated_lt8! {
     }
 }
 
-#[target_feature(enable = "bmi2,ssse3,sse4.1")]
-pub(super) unsafe fn decompress_offset_7(out_next: *mut u8, src: *const u8, length: usize) {
-    let v_raw = load_init_lt8(src, 7);
-    let mask = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1);
-    let v_pat = _mm_shuffle_epi8(v_raw, mask);
-    let mut copied = 0;
-
-    while copied + 64 <= length {
+decompress_offset_rotated_lt8! {
+    fn_name: decompress_offset_7,
+    offset: 7,
+    min_len: 112,
+    stride: 112,
+    mask: _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1),
+    rotated_vecs: [
+        (v_pat1, _mm_setr_epi8(2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3)),
+        (v_pat2, _mm_setr_epi8(4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5)),
+        (v_pat3, _mm_setr_epi8(6, 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0)),
+        (v_pat4, _mm_setr_epi8(1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1, 2)),
+        (v_pat5, _mm_setr_epi8(3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4)),
+        (v_pat6, _mm_setr_epi8(5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6))
+    ],
+    unrolled_stores: |out_next, copied, v_pat| {
         _mm_storeu_si128(out_next.add(copied) as *mut __m128i, v_pat);
-        _mm_storeu_si128(out_next.add(copied + 7) as *mut __m128i, v_pat);
-        _mm_storeu_si128(out_next.add(copied + 14) as *mut __m128i, v_pat);
-        _mm_storeu_si128(out_next.add(copied + 21) as *mut __m128i, v_pat);
-        copied += 28;
-    }
-
-    while copied + 16 <= length {
-        _mm_storeu_si128(out_next.add(copied) as *mut __m128i, v_pat);
-        copied += 7;
-    }
-
-    if copied < length {
-        let mut tmp = [0u8; 16];
-        _mm_storeu_si128(tmp.as_mut_ptr() as *mut __m128i, v_pat);
-        std::ptr::copy_nonoverlapping(tmp.as_ptr(), out_next.add(copied), length - copied);
+        _mm_storeu_si128(out_next.add(copied + 16) as *mut __m128i, v_pat1);
+        _mm_storeu_si128(out_next.add(copied + 32) as *mut __m128i, v_pat2);
+        _mm_storeu_si128(out_next.add(copied + 48) as *mut __m128i, v_pat3);
+        _mm_storeu_si128(out_next.add(copied + 64) as *mut __m128i, v_pat4);
+        _mm_storeu_si128(out_next.add(copied + 80) as *mut __m128i, v_pat5);
+        _mm_storeu_si128(out_next.add(copied + 96) as *mut __m128i, v_pat6);
+    },
+    intermediate: |out_next, copied, v_pat, length| {
+        while *copied + 64 <= length {
+            _mm_storeu_si128(out_next.add(*copied) as *mut __m128i, v_pat);
+            _mm_storeu_si128(out_next.add(*copied + 7) as *mut __m128i, v_pat);
+            _mm_storeu_si128(out_next.add(*copied + 14) as *mut __m128i, v_pat);
+            _mm_storeu_si128(out_next.add(*copied + 21) as *mut __m128i, v_pat);
+            *copied += 28;
+        }
     }
 }
 

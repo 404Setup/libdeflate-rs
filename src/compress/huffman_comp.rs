@@ -95,6 +95,27 @@ fn reverse_codeword(codeword: u32, len: u8) -> u32 {
     (codeword as u16).reverse_bits() as u32 >> (16 - len)
 }
 
+const MAX_TOTAL_FREQ: u64 = (1u64 << (32 - NUM_SYMBOL_BITS)) - 1;
+
+#[cold]
+fn scale_frequencies(num_syms: usize, freqs: &[u32], out: &mut [u32; DEFLATE_MAX_NUM_SYMS]) {
+    let mut sum = 0u64;
+    for i in 0..num_syms {
+        let f = freqs[i];
+        out[i] = f;
+        sum += f as u64;
+    }
+    while sum > MAX_TOTAL_FREQ {
+        sum = 0;
+        for f in &mut out[..num_syms] {
+            if *f != 0 {
+                *f = (*f).div_ceil(2);
+                sum += *f as u64;
+            }
+        }
+    }
+}
+
 fn gen_codewords(
     a: &mut [u32],
     lens: &mut [u8],
@@ -118,9 +139,12 @@ fn gen_codewords(
         next_codewords[len] = (next_codewords[len - 1] + len_counts[len - 1]) << 1;
     }
     for sym in 0..num_syms {
-        if lens[sym] != 0 {
-            a[sym] = reverse_codeword(next_codewords[lens[sym] as usize], lens[sym]);
-            next_codewords[lens[sym] as usize] += 1;
+        let len = lens[sym];
+        if len != 0 {
+            a[sym] = reverse_codeword(next_codewords[len as usize], len);
+            next_codewords[len as usize] += 1;
+        } else {
+            a[sym] = 0;
         }
     }
 }
@@ -132,6 +156,16 @@ pub fn make_huffman_code(
     lens: &mut [u8],
     codewords: &mut [u32],
 ) {
+    assert!((2..=DEFLATE_MAX_NUM_SYMS).contains(&num_syms));
+    let mut scaled_buf = [0u32; DEFLATE_MAX_NUM_SYMS];
+    let total_freq: u64 = freqs[..num_syms].iter().map(|&f| f as u64).sum();
+    let freqs = if total_freq > MAX_TOTAL_FREQ {
+        scale_frequencies(num_syms, freqs, &mut scaled_buf);
+        &scaled_buf[..num_syms]
+    } else {
+        freqs
+    };
+
     let num_used_syms = sort_symbols(num_syms, freqs, lens, codewords);
     if num_used_syms < 2 {
         let sym = if num_used_syms != 0 {
@@ -140,6 +174,8 @@ pub fn make_huffman_code(
             0
         };
         let nonzero_idx = if sym != 0 { sym as usize } else { 1 };
+        codewords[..num_syms].fill(0);
+        lens[..num_syms].fill(0);
         codewords[0] = 0;
         lens[0] = 1;
         codewords[nonzero_idx] = 1;
@@ -155,4 +191,62 @@ pub fn make_huffman_code(
         max_codeword_len,
     );
     gen_codewords(codewords, lens, &len_counts, max_codeword_len, num_syms);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_make_huffman_code_scales_large_frequencies_and_zeroes_unused() {
+        let num_syms = DEFLATE_NUM_LITLEN_SYMS;
+        let mut freqs = [0u32; DEFLATE_NUM_LITLEN_SYMS];
+        for (i, f) in freqs.iter_mut().enumerate() {
+            if i % 3 == 0 {
+                *f = u32::MAX - (i as u32) * 1000;
+            }
+        }
+        let mut lens = [99u8; DEFLATE_NUM_LITLEN_SYMS];
+        let mut codewords = [0xDEAD_BEEFu32; DEFLATE_NUM_LITLEN_SYMS];
+        make_huffman_code(
+            num_syms,
+            DEFLATE_MAX_CODEWORD_LEN,
+            &freqs,
+            &mut lens,
+            &mut codewords,
+        );
+
+        let mut kraft = 0u64;
+        for i in 0..num_syms {
+            if freqs[i] == 0 {
+                assert_eq!(lens[i], 0, "unused sym {i} len");
+                assert_eq!(codewords[i], 0, "unused sym {i} codeword");
+            } else {
+                assert!((1..=DEFLATE_MAX_CODEWORD_LEN as u8).contains(&lens[i]));
+                kraft += 1u64 << (DEFLATE_MAX_CODEWORD_LEN as u8 - lens[i]);
+            }
+        }
+        assert_eq!(kraft, 1u64 << DEFLATE_MAX_CODEWORD_LEN);
+
+        // Single used symbol must also clear stale codeword/len entries.
+        freqs.fill(0);
+        freqs[42] = u32::MAX;
+        lens.fill(77);
+        codewords.fill(0xCAFE_BABE);
+        make_huffman_code(
+            num_syms,
+            DEFLATE_MAX_CODEWORD_LEN,
+            &freqs,
+            &mut lens,
+            &mut codewords,
+        );
+        for i in 0..num_syms {
+            if i == 0 || i == 42 {
+                assert_eq!(lens[i], 1);
+            } else {
+                assert_eq!(lens[i], 0);
+                assert_eq!(codewords[i], 0);
+            }
+        }
+    }
 }

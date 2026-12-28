@@ -92,6 +92,10 @@ pub const MAX_LITLEN_CODEWORD_LEN: usize = 14;
 pub const MAX_OFFSET_CODEWORD_LEN: usize = 15;
 pub const MAX_PRE_CODEWORD_LEN: usize = 7;
 
+// flush_bits_branchless requires bitcount (<8) + len (<=56) <= 63 for 4 literals or 1 match.
+const _: () = assert!(4 * MAX_LITLEN_CODEWORD_LEN <= 56);
+const _: () = assert!(MAX_LITLEN_CODEWORD_LEN + 5 + MAX_OFFSET_CODEWORD_LEN + 13 <= 56);
+
 fn gen_codewords_from_lens(lens: &[u8], codewords: &mut [u32], max_len: usize) {
     let mut len_counts = [0u32; 16];
     for &l in lens {

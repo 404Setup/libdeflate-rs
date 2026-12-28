@@ -121,6 +121,9 @@ mod x86;
 #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
 mod arm;
 
+#[cfg(target_arch = "wasm32")]
+mod wasm;
+
 #[inline]
 pub fn adler32(adler: u32, slice: &[u8]) -> u32 {
     // Fast path when SIMD features are statically guaranteed (e.g. target-cpu=native).
@@ -143,6 +146,16 @@ pub fn adler32(adler: u32, slice: &[u8]) -> u32 {
             target_feature = "avx512bw",
             target_feature = "avx512f"
         )),
+        target_feature = "avx512bw",
+        target_feature = "avx512f"
+    ))]
+    {
+        return unsafe { x86::adler32_x86_avx512_bw(adler, slice) };
+    }
+
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        not(all(target_feature = "avx512bw", target_feature = "avx512f")),
         target_feature = "avx2",
         target_feature = "avxvnni"
     ))]
@@ -152,17 +165,12 @@ pub fn adler32(adler: u32, slice: &[u8]) -> u32 {
 
     #[cfg(all(
         any(target_arch = "x86", target_arch = "x86_64"),
-        not(all(
-            target_feature = "avx512vl",
-            target_feature = "avx512vnni",
-            target_feature = "avx512bw",
-            target_feature = "avx512f"
-        )),
+        not(all(target_feature = "avx512bw", target_feature = "avx512f")),
         not(all(target_feature = "avx2", target_feature = "avxvnni")),
         target_feature = "avx2"
     ))]
     {
-        unsafe { x86::adler32_x86_avx2(adler, slice) }
+        return unsafe { x86::adler32_x86_avx2(adler, slice) };
     }
 
     #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
@@ -170,12 +178,21 @@ pub fn adler32(adler: u32, slice: &[u8]) -> u32 {
         return unsafe { arm::adler32_arm_neon_dotprod(adler, slice) };
     }
 
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        return wasm::adler32_wasm_simd128(adler, slice);
+    }
+
     #[cfg(not(any(
         all(
             any(target_arch = "x86", target_arch = "x86_64"),
-            target_feature = "avx2"
+            any(
+                target_feature = "avx2",
+                all(target_feature = "avx512bw", target_feature = "avx512f")
+            )
         ),
-        all(target_arch = "aarch64", target_feature = "dotprod")
+        all(target_arch = "aarch64", target_feature = "dotprod"),
+        all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     {
         type Adler32Fn = unsafe fn(u32, &[u8]) -> u32;
@@ -190,11 +207,17 @@ pub fn adler32(adler: u32, slice: &[u8]) -> u32 {
                 {
                     return x86::adler32_x86_avx512_vnni;
                 }
+                if is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512f") {
+                    return x86::adler32_x86_avx512_bw;
+                }
                 if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("avxvnni") {
                     return x86::adler32_x86_avx2_vnni;
                 }
                 if is_x86_feature_detected!("avx2") {
                     return x86::adler32_x86_avx2;
+                }
+                if is_x86_feature_detected!("ssse3") {
+                    return x86::adler32_x86_ssse3;
                 }
                 if is_x86_feature_detected!("sse2") {
                     return x86::adler32_x86_sse2;

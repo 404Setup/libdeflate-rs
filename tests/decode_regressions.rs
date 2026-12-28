@@ -644,4 +644,89 @@ fn rejects_reserved_litlen_and_offset_symbols_even_with_full_history() {
     }
 }
 
+#[test]
+fn streaming_short_input_on_truncated_reserved_symbol() {
+    // 0..=7 have lengths 1..=8, reserved sym 286 has length 9 (canonical 0b111111110),
+    // and sym 256 (EOB) + sym 257 have length 10. With only 8 '1' bits present, zero-padding
+    // matches sym 286 even though only 8 bits remain (< 9), so streaming must ask for more input.
+    let mut litlen_lens = vec![0u8; 287];
+    for (sym, len) in litlen_lens.iter_mut().enumerate().take(8) {
+        *len = (sym + 1) as u8;
+    }
+    litlen_lens[286] = 9;
+    litlen_lens[256] = 10;
+    litlen_lens[257] = 10;
+
+    let mut bw = BitWriter::new();
+    bw.write(5, 3);
+    bw.write((litlen_lens.len() - 257) as u32, 5);
+    bw.write(0, 5); // 1 offset symbol
+    bw.write(15, 4);
+    for sym in [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ] {
+        bw.write(if sym < 13 { 4 } else { 5 }, 3);
+    }
+    for &sym in litlen_lens.iter().chain([0u8].iter()) {
+        let (code, len) = if sym < 13 {
+            (sym as u32, 4)
+        } else {
+            (sym as u32 + 13, 5)
+        };
+        bw.write_huff(code, len);
+    }
+    // Align to a byte boundary using the 1-bit literal 0 (code 0), then push 8 '1' bits
+    // so exactly 8 bits remain in the stream (fewer than sym 286's 9-bit length).
+    let header_bits = bw.bits.len();
+    let pad_to_byte = (8 - (header_bits % 8)) % 8;
+    for _ in 0..pad_to_byte {
+        bw.write_huff(0, 1);
+    }
+    for _ in 0..8 {
+        bw.bits.push(1);
+    }
+    let truncated = bw.finish();
+    let mut out = vec![0u8; 64];
+    let mut out_idx = 0;
+    assert_eq!(
+        Decompressor::new()
+            .decompress_streaming(&truncated, &mut out, &mut out_idx)
+            .0,
+        DecompressResult::ShortInput
+    );
+
+    // Adding the 9th bit (0) and trailing padding completes sym 286 -> must fail with BadData.
+    let mut full_bw = BitWriter::new();
+    full_bw.write(5, 3);
+    full_bw.write((litlen_lens.len() - 257) as u32, 5);
+    full_bw.write(0, 5);
+    full_bw.write(15, 4);
+    for sym in [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ] {
+        full_bw.write(if sym < 13 { 4 } else { 5 }, 3);
+    }
+    for &sym in litlen_lens.iter().chain([0u8].iter()) {
+        let (code, len) = if sym < 13 {
+            (sym as u32, 4)
+        } else {
+            (sym as u32 + 13, 5)
+        };
+        full_bw.write_huff(code, len);
+    }
+    for _ in 0..pad_to_byte {
+        full_bw.write_huff(0, 1);
+    }
+    full_bw.write_huff(0b1_1111_1110, 9);
+    full_bw.write(0, 16);
+    let full = full_bw.finish();
+    let mut out_idx2 = 0;
+    assert_eq!(
+        Decompressor::new()
+            .decompress_streaming(&full, &mut out, &mut out_idx2)
+            .0,
+        DecompressResult::BadData
+    );
+}
+
 

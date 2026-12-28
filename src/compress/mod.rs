@@ -48,8 +48,8 @@ pub(crate) const PARALLEL_CHUNK_SIZE: usize = 256 * 1024;
 pub(crate) const PARALLEL_THRESHOLD: usize = 384 * 1024;
 
 struct PooledWorker<'a> {
-    pool: &'a std::sync::Mutex<Vec<(Compressor, Vec<u8>)>>,
-    worker: Option<(Compressor, Vec<u8>)>,
+    pool: &'a std::sync::Mutex<Vec<Compressor>>,
+    worker: Option<Compressor>,
 }
 
 impl Drop for PooledWorker<'_> {
@@ -91,7 +91,8 @@ pub struct Compressor {
     path_nodes: Vec<(u16, u16)>,
     match_cache: Vec<u32>,
     match_offsets: Vec<u32>,
-    worker_pool: std::sync::Mutex<Vec<(Compressor, Vec<u8>)>>,
+    worker_pool: std::sync::Mutex<Vec<Compressor>>,
+    output_buffers: Vec<Vec<u8>>,
 }
 
 impl Compressor {
@@ -112,13 +113,15 @@ impl Compressor {
             literal_costs: [0; 256],
             length_costs: [0; DEFLATE_MAX_MATCH_LEN + 1],
             offset_slot_costs: [0; 32],
-            mf: Some(if level == 1 {
-                MatchFinderEnum::Table(HtMatchFinder::new())
+            mf: if level == 0 {
+                None
+            } else if level == 1 {
+                Some(MatchFinderEnum::Table(HtMatchFinder::new()))
             } else if level >= 10 {
-                MatchFinderEnum::Bt(BtMatchFinder::new())
+                Some(MatchFinderEnum::Bt(BtMatchFinder::new()))
             } else {
-                MatchFinderEnum::Chain(MatchFinder::new())
-            }),
+                Some(MatchFinderEnum::Chain(MatchFinder::new()))
+            },
             // Allocate sequence and DP scratch buffers lazily so small inputs avoid multi-MB churn.
             sequences: Vec::new(),
             dp_costs: Vec::new(),
@@ -129,6 +132,7 @@ impl Compressor {
             match_cache: Vec::new(),
             match_offsets: Vec::new(),
             worker_pool: std::sync::Mutex::new(Vec::new()),
+            output_buffers: Vec::new(),
         };
         c.init_params();
         c
@@ -275,33 +279,49 @@ impl Compressor {
         }
 
         if input.len() >= PARALLEL_THRESHOLD {
+            use std::sync::atomic::{AtomicU32, Ordering};
+
             let chunk_size = PARALLEL_CHUNK_SIZE;
             let num_chunks = input.len().div_ceil(chunk_size);
-            let chunk_bound = Self::deflate_compress_bound(chunk_size);
+            let chunk_bound = Self::deflate_compress_bound(chunk_size).saturating_add(5);
+            if self.output_buffers.len() < num_chunks {
+                self.output_buffers
+                    .reserve(num_chunks - self.output_buffers.len());
+                while self.output_buffers.len() < num_chunks {
+                    let mut buf = Vec::new();
+                    if buf.try_reserve_exact(chunk_bound).is_err() {
+                        return (CompressResult::InsufficientSpace, 0, 0);
+                    }
+                    self.output_buffers.push(buf);
+                }
+            }
+
             let level = self.compression_level;
             let pool = &self.worker_pool;
+            let last_valid_bits = AtomicU32::new(0);
 
-            let compressed_chunks_res: Vec<io::Result<(Vec<u8>, u32)>> = input
+            let par_res: io::Result<()> = input
                 .par_chunks(chunk_size)
+                .zip(self.output_buffers[..num_chunks].par_iter_mut())
                 .enumerate()
-                .map_init(
+                .try_for_each_init(
                     || {
-                        let w = pool
+                        let comp = pool
                             .lock()
                             .ok()
                             .and_then(|mut g| g.pop())
-                            .unwrap_or_else(|| (Compressor::new(level), Vec::new()));
+                            .unwrap_or_else(|| Compressor::new(level));
                         PooledWorker {
                             pool,
-                            worker: Some(w),
+                            worker: Some(comp),
                         }
                     },
-                    |pooled, (i, chunk)| {
-                        let (compressor, buf) = pooled.worker.as_mut().unwrap();
+                    |pooled, (i, (chunk, buf))| -> io::Result<()> {
+                        let compressor = pooled.worker.as_mut().unwrap();
                         let is_last = i == num_chunks - 1;
                         let mode = if is_last { flush_mode } else { FlushMode::Sync };
 
-                        let bound = Self::deflate_compress_bound(chunk.len());
+                        let bound = Self::deflate_compress_bound(chunk.len()).saturating_add(5);
                         buf.clear();
                         if buf.capacity() < bound {
                             buf.try_reserve_exact(bound - buf.capacity())
@@ -314,45 +334,39 @@ impl Compressor {
                             assert!(size <= bound);
                             // SAFETY: successful compression initialized the first `size` bytes.
                             unsafe { buf.set_len(size) };
-                            let out = if size < buf.capacity() / 2 {
-                                buf.to_vec()
-                            } else {
-                                let mut next = Vec::new();
-                                if next.try_reserve_exact(chunk_bound).is_err() {
-                                    next = Vec::new();
-                                }
-                                std::mem::replace(buf, next)
-                            };
-                            Ok((out, valid_bits))
+                            if is_last {
+                                last_valid_bits.store(valid_bits, Ordering::Relaxed);
+                            }
+                            Ok(())
                         } else {
                             Err(io::Error::other("Compression failed"))
                         }
                     },
-                )
-                .collect();
+                );
+
+            if par_res.is_err() {
+                return (CompressResult::InsufficientSpace, 0, 0);
+            }
 
             let mut out_idx = 0;
-            let mut last_valid_bits = 0;
-            for res in compressed_chunks_res {
-                match res {
-                    Ok((data, valid_bits)) => {
-                        if data.len() > output.len() - out_idx {
-                            return (CompressResult::InsufficientSpace, 0, 0);
-                        }
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                data.as_ptr(),
-                                output.as_mut_ptr().add(out_idx) as *mut u8,
-                                data.len(),
-                            );
-                        }
-                        out_idx += data.len();
-                        last_valid_bits = valid_bits;
-                    }
-                    Err(_) => return (CompressResult::InsufficientSpace, 0, 0),
+            for data in self.output_buffers.iter().take(num_chunks) {
+                if data.len() > output.len() - out_idx {
+                    return (CompressResult::InsufficientSpace, 0, 0);
                 }
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        data.as_ptr(),
+                        output.as_mut_ptr().add(out_idx) as *mut u8,
+                        data.len(),
+                    );
+                }
+                out_idx += data.len();
             }
-            return (CompressResult::Success, out_idx, last_valid_bits);
+            return (
+                CompressResult::Success,
+                out_idx,
+                last_valid_bits.into_inner(),
+            );
         }
 
         let mut bs = Bitstream::new(output);

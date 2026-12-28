@@ -25,19 +25,20 @@ pub unsafe fn adler32_arm_neon(adler: u32, p: &[u8]) -> u32 {
     let mut s2 = adler >> 16;
     let mut data = p;
 
-    let mults_v = [
-        vld1q_u16(MULTS_U16.as_ptr()),
-        vld1q_u16(MULTS_U16.as_ptr().add(8)),
-        vld1q_u16(MULTS_U16.as_ptr().add(16)),
-        vld1q_u16(MULTS_U16.as_ptr().add(24)),
-        vld1q_u16(MULTS_U16.as_ptr().add(32)),
-        vld1q_u16(MULTS_U16.as_ptr().add(40)),
-        vld1q_u16(MULTS_U16.as_ptr().add(48)),
-        vld1q_u16(MULTS_U16.as_ptr().add(56)),
-    ];
+    if data.len() >= 64 {
+        let mults_v = [
+            vld1q_u16(MULTS_U16.as_ptr()),
+            vld1q_u16(MULTS_U16.as_ptr().add(8)),
+            vld1q_u16(MULTS_U16.as_ptr().add(16)),
+            vld1q_u16(MULTS_U16.as_ptr().add(24)),
+            vld1q_u16(MULTS_U16.as_ptr().add(32)),
+            vld1q_u16(MULTS_U16.as_ptr().add(40)),
+            vld1q_u16(MULTS_U16.as_ptr().add(48)),
+            vld1q_u16(MULTS_U16.as_ptr().add(56)),
+        ];
 
-    while data.len() >= 64 {
-        let n = std::cmp::min(data.len(), 5504) & !63;
+        while data.len() >= 64 {
+            let n = std::cmp::min(data.len(), 5504) & !63;
 
         s2 = reduce_mod_65521(s2 + s1 * n as u32);
 
@@ -84,6 +85,7 @@ pub unsafe fn adler32_arm_neon(adler: u32, p: &[u8]) -> u32 {
 
         s1 = reduce_mod_65521(s1 + vaddvq_u32(v_s1));
         s2 = reduce_mod_65521(s2 + vaddvq_u32(v_s2));
+        }
     }
 
     for &b in data {
@@ -101,16 +103,17 @@ pub unsafe fn adler32_arm_neon_dotprod(adler: u32, p: &[u8]) -> u32 {
     let mut s2 = adler >> 16;
     let mut data = p;
 
-    let mults_v = [
-        vld1q_u8(MULTS_U8.as_ptr()),
-        vld1q_u8(MULTS_U8.as_ptr().add(16)),
-        vld1q_u8(MULTS_U8.as_ptr().add(32)),
-        vld1q_u8(MULTS_U8.as_ptr().add(48)),
-    ];
-    let ones = vdupq_n_u8(1);
+    if data.len() >= 64 {
+        let mults_v = [
+            vld1q_u8(MULTS_U8.as_ptr()),
+            vld1q_u8(MULTS_U8.as_ptr().add(16)),
+            vld1q_u8(MULTS_U8.as_ptr().add(32)),
+            vld1q_u8(MULTS_U8.as_ptr().add(48)),
+        ];
+        let ones = vdupq_n_u8(1);
 
-    while data.len() >= 64 {
-        let n = std::cmp::min(data.len(), 5504) & !63;
+        while data.len() >= 64 {
+            let n = std::cmp::min(data.len(), 5504) & !63;
 
         s2 = reduce_mod_65521(s2 + s1 * n as u32);
 
@@ -165,6 +168,7 @@ pub unsafe fn adler32_arm_neon_dotprod(adler: u32, p: &[u8]) -> u32 {
 
         s1 = reduce_mod_65521(s1 + vaddvq_u32(v_s1));
         s2 = reduce_mod_65521(s2 + vaddvq_u32(v_s2));
+        }
     }
 
     for &b in data {
