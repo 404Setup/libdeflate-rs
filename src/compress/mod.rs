@@ -87,7 +87,6 @@ pub struct Compressor {
     dp_costs: Vec<u32>,
     dp_path: Vec<u32>,
     split_stats: BlockSplitStats,
-    matches: Vec<(u16, u16)>,
     path_nodes: Vec<(u16, u16)>,
     match_cache: Vec<u32>,
     match_offsets: Vec<u32>,
@@ -127,7 +126,6 @@ impl Compressor {
             dp_costs: Vec::new(),
             dp_path: Vec::new(),
             split_stats: BlockSplitStats::new(),
-            matches: Vec::new(),
             path_nodes: Vec::new(),
             match_cache: Vec::new(),
             match_offsets: Vec::new(),
@@ -412,7 +410,7 @@ impl Compressor {
         }
 
         mf.advance(input.len());
-        total_bits.div_ceil(8)
+        total_bits
     }
 
     pub fn compress_to_size(&mut self, input: &[u8], final_block: bool) -> (CompressResult, usize) {
@@ -430,10 +428,41 @@ impl Compressor {
             None => return (CompressResult::InternalError, 0),
         };
 
-        let res = match &mut mf_enum {
-            MatchFinderEnum::Chain(mf) => self.compress_to_size_loop(mf, input, final_block),
-            MatchFinderEnum::Table(mf) => self.compress_to_size_loop(mf, input, final_block),
-            MatchFinderEnum::Bt(mf) => self.compress_to_size_loop(mf, input, final_block),
+        let res = if input.len() >= PARALLEL_THRESHOLD {
+            let chunks: Vec<&[u8]> = input.chunks(PARALLEL_CHUNK_SIZE).collect();
+            let last_idx = chunks.len() - 1;
+            let mut total_bytes = 0usize;
+            for (i, chunk) in chunks.into_iter().enumerate() {
+                match &mut mf_enum {
+                    MatchFinderEnum::Chain(mf) => mf.reset(),
+                    MatchFinderEnum::Table(mf) => mf.reset(),
+                    MatchFinderEnum::Bt(mf) => mf.reset(),
+                }
+                let chunk_bits = match &mut mf_enum {
+                    MatchFinderEnum::Chain(mf) => self.compress_to_size_loop(mf, chunk, i == last_idx && final_block),
+                    MatchFinderEnum::Table(mf) => self.compress_to_size_loop(mf, chunk, i == last_idx && final_block),
+                    MatchFinderEnum::Bt(mf) => self.compress_to_size_loop(mf, chunk, i == last_idx && final_block),
+                };
+                if i < last_idx {
+                    // Non-final parallel chunks end with FlushMode::Sync (3-bit header + align + 00 00 FF FF).
+                    total_bytes += (chunk_bits + 3).div_ceil(8) + 4;
+                } else {
+                    total_bytes += chunk_bits.div_ceil(8);
+                }
+            }
+            match &mut mf_enum {
+                MatchFinderEnum::Chain(mf) => mf.reset(),
+                MatchFinderEnum::Table(mf) => mf.reset(),
+                MatchFinderEnum::Bt(mf) => mf.reset(),
+            }
+            total_bytes
+        } else {
+            let total_bits = match &mut mf_enum {
+                MatchFinderEnum::Chain(mf) => self.compress_to_size_loop(mf, input, final_block),
+                MatchFinderEnum::Table(mf) => self.compress_to_size_loop(mf, input, final_block),
+                MatchFinderEnum::Bt(mf) => self.compress_to_size_loop(mf, input, final_block),
+            };
+            total_bits.div_ceil(8)
         };
 
         self.mf = Some(mf_enum);

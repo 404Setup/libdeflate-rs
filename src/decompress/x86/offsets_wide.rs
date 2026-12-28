@@ -248,52 +248,6 @@ unsafe fn decompress_offset_cycle3<const SHIFT: i32>(
 }
 
 #[target_feature(enable = "bmi2,ssse3,sse4.1")]
-unsafe fn decompress_offset_cycle3_step<const BASE: usize, const SHIFT: i32>(
-    out_next: *mut u8,
-    src: *const u8,
-    mut v0: __m128i,
-    length: usize,
-) {
-    let mut v1 = _mm_loadu_si128(src.add(16) as *const __m128i);
-    let v_tail = _mm_loadu_si128(src.add(BASE) as *const __m128i);
-    let mut v2 = _mm_alignr_epi8::<SHIFT>(v0, v_tail);
-    let mut copied = 16;
-
-    while copied + 96 <= length {
-        let next_v0 = _mm_alignr_epi8::<SHIFT>(v1, v0);
-        let next_v1 = _mm_alignr_epi8::<SHIFT>(v2, v1);
-        let next_v2 = _mm_alignr_epi8::<SHIFT>(next_v0, v2);
-        let next_v3 = _mm_alignr_epi8::<SHIFT>(next_v1, next_v0);
-        let next_v4 = _mm_alignr_epi8::<SHIFT>(next_v2, next_v1);
-        let next_v5 = _mm_alignr_epi8::<SHIFT>(next_v3, next_v2);
-        _mm_storeu_si128(out_next.add(copied) as *mut __m128i, v1);
-        _mm_storeu_si128(out_next.add(copied + 16) as *mut __m128i, v2);
-        _mm_storeu_si128(out_next.add(copied + 32) as *mut __m128i, next_v0);
-        _mm_storeu_si128(out_next.add(copied + 48) as *mut __m128i, next_v1);
-        _mm_storeu_si128(out_next.add(copied + 64) as *mut __m128i, next_v2);
-        _mm_storeu_si128(out_next.add(copied + 80) as *mut __m128i, next_v3);
-        v0 = next_v3;
-        v1 = next_v4;
-        v2 = next_v5;
-        copied += 96;
-    }
-
-    if copied + 48 <= length {
-        let next_v0 = _mm_alignr_epi8::<SHIFT>(v1, v0);
-        let next_v1 = _mm_alignr_epi8::<SHIFT>(v2, v1);
-        let next_v2 = _mm_alignr_epi8::<SHIFT>(next_v0, v2);
-        _mm_storeu_si128(out_next.add(copied) as *mut __m128i, v1);
-        _mm_storeu_si128(out_next.add(copied + 16) as *mut __m128i, v2);
-        _mm_storeu_si128(out_next.add(copied + 32) as *mut __m128i, next_v0);
-        v1 = next_v1;
-        v2 = next_v2;
-        copied += 48;
-    }
-
-    store_cycle_tail!(out_next, src, copied, length, [v1, v2]);
-}
-
-#[target_feature(enable = "bmi2,ssse3,sse4.1")]
 unsafe fn decompress_offset_cycle4<const SHIFT: i32>(
     out_next: *mut u8,
     src: *const u8,
@@ -611,7 +565,7 @@ pub(super) unsafe fn copy_match_offset_ge_16(
         39 => decompress_offset_cycle3::<9>(out_next, src, v, length),
         40 => decompress_offset_40(out_next, src, v, length),
         41 => decompress_offset_cycle3::<7>(out_next, src, v, length),
-        42 => decompress_offset_cycle3_step::<26, 6>(out_next, src, v, length),
+        42 => decompress_offset_cycle3::<6>(out_next, src, v, length),
         43 => decompress_offset_cycle3::<5>(out_next, src, v, length),
         44 => decompress_offset_44(out_next, src, v, length),
         45 => decompress_offset_cycle3::<3>(out_next, src, v, length),

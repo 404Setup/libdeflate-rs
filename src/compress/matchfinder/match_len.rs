@@ -19,6 +19,8 @@ pub enum MatchLenStrategy {
     Avx10,
     #[cfg(target_arch = "aarch64")]
     Neon,
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    WasmSimd128,
 }
 
 pub(super) trait MatchLen {
@@ -119,6 +121,16 @@ impl MatchLen for NeonStrategy {
     #[inline(always)]
     unsafe fn calc(a: *const u8, b: *const u8, max_len: usize) -> usize {
         match_len_neon(a, b, max_len)
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(super) struct WasmSimd128Strategy;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+impl MatchLen for WasmSimd128Strategy {
+    #[inline(always)]
+    unsafe fn calc(a: *const u8, b: *const u8, max_len: usize) -> usize {
+        match_len_wasm_simd128(a, b, max_len)
     }
 }
 
@@ -328,7 +340,7 @@ pub(super) unsafe fn match_len_avx2(a: *const u8, b: *const u8, max_len: usize) 
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
-#[target_feature(enable = "avx512bw")]
+#[target_feature(enable = "avx512bw,avx2")]
 pub(super) unsafe fn match_len_avx512(a: *const u8, b: *const u8, max_len: usize) -> usize {
     let mut len = 0;
 
@@ -454,6 +466,29 @@ pub(super) unsafe fn match_len_avx10(a: *const u8, b: *const u8, max_len: usize)
 pub(super) unsafe fn match_len_neon(a: *const u8, b: *const u8, max_len: usize) -> usize {
     let mut len = 0;
 
+    while len + 64 <= max_len {
+        let xor0 = veorq_u8(vld1q_u8(a.add(len)), vld1q_u8(b.add(len)));
+        let xor1 = veorq_u8(vld1q_u8(a.add(len + 16)), vld1q_u8(b.add(len + 16)));
+        let xor2 = veorq_u8(vld1q_u8(a.add(len + 32)), vld1q_u8(b.add(len + 32)));
+        let xor3 = veorq_u8(vld1q_u8(a.add(len + 48)), vld1q_u8(b.add(len + 48)));
+        let c64 = vreinterpretq_u64_u8(vorrq_u8(vorrq_u8(xor0, xor1), vorrq_u8(xor2, xor3)));
+        if (vgetq_lane_u64::<0>(c64) | vgetq_lane_u64::<1>(c64)) == 0 {
+            len += 64;
+            continue;
+        }
+        for (off, xvec) in [(0usize, xor0), (16, xor1), (32, xor2), (48, xor3)] {
+            let x = vreinterpretq_u64_u8(xvec);
+            let lo = vgetq_lane_u64::<0>(x);
+            if lo != 0 {
+                return len + off + (lo.to_le().trailing_zeros() as usize >> 3);
+            }
+            let hi = vgetq_lane_u64::<1>(x);
+            if hi != 0 {
+                return len + off + 8 + (hi.to_le().trailing_zeros() as usize >> 3);
+            }
+        }
+    }
+
     while len + 32 <= max_len {
         let xor0 = veorq_u8(vld1q_u8(a.add(len)), vld1q_u8(b.add(len)));
         let xor1 = veorq_u8(vld1q_u8(a.add(len + 16)), vld1q_u8(b.add(len + 16)));
@@ -497,13 +532,59 @@ pub(super) unsafe fn match_len_neon(a: *const u8, b: *const u8, max_len: usize) 
     len + match_len_sw(a.add(len), b.add(len), max_len - len)
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+pub(super) unsafe fn match_len_wasm_simd128(a: *const u8, b: *const u8, max_len: usize) -> usize {
+    use core::arch::wasm32::*;
+    let mut len = 0;
+
+    while len + 32 <= max_len {
+        let cmp0 = u8x16_eq(
+            v128_load(a.add(len) as *const v128),
+            v128_load(b.add(len) as *const v128),
+        );
+        let cmp1 = u8x16_eq(
+            v128_load(a.add(len + 16) as *const v128),
+            v128_load(b.add(len + 16) as *const v128),
+        );
+        let both = v128_and(cmp0, cmp1);
+        if u8x16_bitmask(both) == 0xFFFF {
+            len += 32;
+            continue;
+        }
+        let m0 = u8x16_bitmask(cmp0);
+        if m0 != 0xFFFF {
+            return len + (!m0 as u16).trailing_zeros() as usize;
+        }
+        let m1 = u8x16_bitmask(cmp1);
+        return len + 16 + (!m1 as u16).trailing_zeros() as usize;
+    }
+
+    if len + 16 <= max_len {
+        let cmp = u8x16_eq(
+            v128_load(a.add(len) as *const v128),
+            v128_load(b.add(len) as *const v128),
+        );
+        let m = u8x16_bitmask(cmp);
+        if m != 0xFFFF {
+            return len + (!m as u16).trailing_zeros() as usize;
+        }
+        len += 16;
+    }
+
+    len + match_len_sw(a.add(len), b.add(len), max_len - len)
+}
+
 pub(super) fn get_match_len_strategy() -> MatchLenStrategy {
     #[cfg(target_arch = "x86_64")]
     {
-        if is_x86_feature_detected!("avx512vl") && is_x86_feature_detected!("avx512bw") {
+        if is_x86_feature_detected!("avx512vl")
+            && is_x86_feature_detected!("avx512bw")
+            && is_x86_feature_detected!("avx2")
+        {
             return MatchLenStrategy::Avx10;
         }
-        if is_x86_feature_detected!("avx512bw") {
+        if is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx2") {
             return MatchLenStrategy::Avx512;
         }
         if is_x86_feature_detected!("avx2") {
@@ -519,5 +600,10 @@ pub(super) fn get_match_len_strategy() -> MatchLenStrategy {
             return MatchLenStrategy::Neon;
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        return MatchLenStrategy::WasmSimd128;
+    }
+    #[allow(unreachable_code)]
     MatchLenStrategy::Scalar
 }

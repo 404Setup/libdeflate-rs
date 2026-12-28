@@ -168,7 +168,11 @@ impl Decompressor {
             target_feature = "sse4.1"
         ))]
         {
-            let res = unsafe { x86::decompress_bmi2_ptr(self, input, out_ptr, out_len) };
+            let res = if is_x86_feature_detected!("avx2") {
+                unsafe { x86::decompress_bmi2_avx2_ptr(self, input, out_ptr, out_len) }
+            } else {
+                unsafe { x86::decompress_bmi2_ptr(self, input, out_ptr, out_len) }
+            };
             self.reset_stream_state();
             res
         }
@@ -329,6 +333,8 @@ impl Decompressor {
                     if self.bitsleft == 0 {
                         // The word refill may leave uncounted bits above the valid bytes.
                         self.bitbuf = 0;
+                    } else if self.bitsleft < 64 {
+                        self.bitbuf &= (1u64 << self.bitsleft) - 1;
                     }
                     let available_in = input.len() - in_idx;
                     let available_out = out_len - *out_idx;

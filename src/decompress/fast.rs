@@ -3,7 +3,63 @@ use super::tables::*;
 use super::{DecompressResult, Decompressor, DecompressorState, refill_bits};
 use crate::common::*;
 
-/// Fast match copy specialized for AArch64 NEON, falling back to scalar on other targets.
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
+    all(target_arch = "wasm32", target_feature = "simd128", target_endian = "little")
+))]
+const SMALL_OFFSET_SHUFFLE: [[u8; 16]; 16] = {
+    let mut table = [[0u8; 16]; 16];
+    let mut offset = 1;
+    while offset < 16 {
+        let mut i = 0;
+        while i < 16 {
+            let k = i % offset;
+            table[offset][i] = if offset < 8 || k < 8 {
+                k as u8
+            } else {
+                (k + 16 - offset) as u8
+            };
+            i += 1;
+        }
+        offset += 1;
+    }
+    table
+};
+
+/// Loads strictly `offset` initialized bytes (for `offset` in `3, 5, 6, 7, 9..=15`)
+/// matching `SMALL_OFFSET_SHUFFLE[offset]`.
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
+    all(target_arch = "wasm32", target_feature = "simd128", target_endian = "little")
+))]
+#[inline(always)]
+unsafe fn load_small_offset_pair(src: *const u8, offset: usize) -> (u64, u64) {
+    unsafe {
+        if offset < 8 {
+            let lo = match offset {
+                3 => ((src as *const u16).read_unaligned() as u64) | ((*src.add(2) as u64) << 16),
+                5 => ((src as *const u32).read_unaligned() as u64) | ((*src.add(4) as u64) << 32),
+                6 => {
+                    ((src as *const u32).read_unaligned() as u64)
+                        | (((src.add(4) as *const u16).read_unaligned() as u64) << 32)
+                }
+                7 => {
+                    ((src as *const u32).read_unaligned() as u64)
+                        | (((src.add(4) as *const u16).read_unaligned() as u64) << 32)
+                        | ((*src.add(6) as u64) << 48)
+                }
+                _ => unreachable!(),
+            };
+            (lo, 0)
+        } else {
+            let lo = (src as *const u64).read_unaligned();
+            let hi = (src.add(offset - 8) as *const u64).read_unaligned();
+            (lo, hi)
+        }
+    }
+}
+
+/// Fast match copy specialized for AArch64 NEON, WASM SIMD128, and non-BMI2 x86_64 SSE2.
 ///
 /// # Safety
 ///
@@ -87,6 +143,44 @@ unsafe fn copy_match_fast(out_next: *mut u8, offset: usize, length: usize) {
                 while i + k < length {
                     *out_next.add(i + k) = pat_bytes[k];
                     k += 1;
+                }
+            }
+            return;
+        }
+        #[cfg(target_endian = "little")]
+        if offset < 16 && length >= 16 {
+            let (lo, hi) = load_small_offset_pair(src, offset);
+            let raw = vreinterpretq_u8_u64(vsetq_lane_u64::<1>(hi, vdupq_n_u64(lo)));
+            let idx = vld1q_u8(SMALL_OFFSET_SHUFFLE.get_unchecked(offset).as_ptr());
+            let pat = vqtbl1q_u8(raw, idx);
+            let mut copied = 0;
+            while copied + 16 <= length {
+                vst1q_u8(out_next.add(copied), pat);
+                copied += offset;
+            }
+            if copied < length {
+                let rem = length - copied;
+                if rem >= 8 {
+                    let lo64 = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(pat));
+                    (out_next.add(copied) as *mut u64).write_unaligned(lo64);
+                    copied += 8;
+                    if copied < length {
+                        let hi64 = vgetq_lane_u64::<1>(vreinterpretq_u64_u8(pat));
+                        let bytes = hi64.to_ne_bytes();
+                        let mut k = 0;
+                        while copied + k < length {
+                            *out_next.add(copied + k) = bytes[k];
+                            k += 1;
+                        }
+                    }
+                } else {
+                    let lo64 = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(pat));
+                    let bytes = lo64.to_ne_bytes();
+                    let mut k = 0;
+                    while copied + k < length {
+                        *out_next.add(copied + k) = bytes[k];
+                        k += 1;
+                    }
                 }
             }
             return;
@@ -185,6 +279,43 @@ unsafe fn copy_match_fast(out_next: *mut u8, offset: usize, length: usize) {
             }
             return;
         }
+        #[cfg(target_endian = "little")]
+        if offset < 16 && length >= 16 {
+            let (lo, hi) = load_small_offset_pair(src, offset);
+            let raw = u64x2(lo, hi);
+            let idx = v128_load(SMALL_OFFSET_SHUFFLE.get_unchecked(offset).as_ptr() as *const v128);
+            let pat = u8x16_swizzle(raw, idx);
+            let mut copied = 0;
+            while copied + 16 <= length {
+                v128_store(out_next.add(copied) as *mut v128, pat);
+                copied += offset;
+            }
+            if copied < length {
+                let rem = length - copied;
+                let lo64 = u64x2_extract_lane::<0>(pat);
+                if rem >= 8 {
+                    (out_next.add(copied) as *mut u64).write_unaligned(lo64);
+                    copied += 8;
+                    if copied < length {
+                        let hi64 = u64x2_extract_lane::<1>(pat);
+                        let bytes = hi64.to_ne_bytes();
+                        let mut k = 0;
+                        while copied + k < length {
+                            *out_next.add(copied + k) = bytes[k];
+                            k += 1;
+                        }
+                    }
+                } else {
+                    let bytes = lo64.to_ne_bytes();
+                    let mut k = 0;
+                    while copied + k < length {
+                        *out_next.add(copied + k) = bytes[k];
+                        k += 1;
+                    }
+                }
+            }
+            return;
+        }
         if offset >= 16 {
             let mut i = 0;
             while i + 16 <= length {
@@ -200,9 +331,89 @@ unsafe fn copy_match_fast(out_next: *mut u8, offset: usize, length: usize) {
         copy_match_scalar(out_next, offset, length);
     }
 
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(target_arch = "aarch64", target_feature = "neon")),
+        not(all(target_arch = "wasm32", target_feature = "simd128"))
+    ))]
+    unsafe {
+        use core::arch::x86_64::*;
+        let src = out_next.sub(offset);
+        if offset >= length {
+            if length >= 16 {
+                let mut i = 0;
+                while i + 16 < length {
+                    let v = _mm_loadu_si128(src.add(i) as *const __m128i);
+                    _mm_storeu_si128(out_next.add(i) as *mut __m128i, v);
+                    i += 16;
+                }
+                let t = _mm_loadu_si128(src.add(length - 16) as *const __m128i);
+                _mm_storeu_si128(out_next.add(length - 16) as *mut __m128i, t);
+                return;
+            }
+            if length >= 8 {
+                let a = (src as *const u64).read_unaligned();
+                let b = (src.add(length - 8) as *const u64).read_unaligned();
+                (out_next as *mut u64).write_unaligned(a);
+                (out_next.add(length - 8) as *mut u64).write_unaligned(b);
+                return;
+            }
+            std::ptr::copy_nonoverlapping(src, out_next, length);
+            return;
+        }
+        if offset == 1 || offset == 2 || offset == 4 || offset == 8 {
+            let v = match offset {
+                1 => _mm_set1_epi8(*src as i8),
+                2 => _mm_set1_epi16((src as *const u16).read_unaligned() as i16),
+                4 => _mm_set1_epi32((src as *const u32).read_unaligned() as i32),
+                _ => _mm_set1_epi64x((src as *const u64).read_unaligned() as i64),
+            };
+            let mut i = 0;
+            while i + 64 <= length {
+                _mm_storeu_si128(out_next.add(i) as *mut __m128i, v);
+                _mm_storeu_si128(out_next.add(i + 16) as *mut __m128i, v);
+                _mm_storeu_si128(out_next.add(i + 32) as *mut __m128i, v);
+                _mm_storeu_si128(out_next.add(i + 48) as *mut __m128i, v);
+                i += 64;
+            }
+            while i + 16 <= length {
+                _mm_storeu_si128(out_next.add(i) as *mut __m128i, v);
+                i += 16;
+            }
+            if i < length {
+                let lo = _mm_cvtsi128_si64(v) as u64;
+                if length - i >= 8 {
+                    (out_next.add(i) as *mut u64).write_unaligned(lo);
+                    i += 8;
+                }
+                let bytes = lo.to_ne_bytes();
+                let mut k = 0;
+                while i + k < length {
+                    *out_next.add(i + k) = bytes[k];
+                    k += 1;
+                }
+            }
+            return;
+        }
+        if offset >= 16 {
+            let mut i = 0;
+            while i + 16 <= length {
+                let v = _mm_loadu_si128(src.add(i) as *const __m128i);
+                _mm_storeu_si128(out_next.add(i) as *mut __m128i, v);
+                i += 16;
+            }
+            if i < length {
+                std::ptr::copy_nonoverlapping(src.add(i), out_next.add(i), length - i);
+            }
+            return;
+        }
+        copy_match_scalar(out_next, offset, length);
+    }
+
     #[cfg(not(any(
         all(target_arch = "aarch64", target_feature = "neon"),
-        all(target_arch = "wasm32", target_feature = "simd128")
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        target_arch = "x86_64"
     )))]
     unsafe {
         copy_match_scalar(out_next, offset, length);
@@ -343,29 +554,12 @@ pub(crate) unsafe fn decompress_fast_ptr(
                                             continue;
                                         }
                                     }
+                                        // Fall through with the already-fetched non-literal entry.
+                                        // Refill lazily right before offset lookup when bitsleft < 28.
+                                    }
                                 }
-                                let word = u64::from_le((in_next as *const u64).read_unaligned());
-                                bitbuf |= word << bitsleft;
-                                in_next = in_next.add(((63 - bitsleft) >> 3) as usize);
-                                bitsleft |= 56;
-                            }
 
-                            if entry & HUFFDEC_EXCEPTIONAL != 0 {
-                                if entry & HUFFDEC_END_OF_BLOCK != 0 {
-                                    bitbuf >>= entry & 0xFF;
-                                    bitsleft -= entry & 0xFF;
-                                    eob_found = true;
-                                    break;
-                                }
-                                if entry & HUFFDEC_SUBTABLE_POINTER != 0 {
-                                    let main_bits = entry & 0xFF;
-                                    bitbuf >>= main_bits;
-                                    bitsleft -= main_bits;
-                                    let subtable_idx = (entry >> 16) as usize;
-                                    let subtable_bits = (entry >> 8) & 0x3F;
-                                    let sub_mask = (1usize << subtable_bits) - 1;
-                                    entry = *litlen_table
-                                        .add(subtable_idx + ((bitbuf as usize) & sub_mask));
+                                let mut is_subtable_lit = false;
                                     if entry & HUFFDEC_EXCEPTIONAL != 0 {
                                         if entry & HUFFDEC_END_OF_BLOCK != 0 {
                                             bitbuf >>= entry & 0xFF;
@@ -373,80 +567,136 @@ pub(crate) unsafe fn decompress_fast_ptr(
                                             eob_found = true;
                                             break;
                                         }
-                                        in_idx = in_next.offset_from(in_ptr_start) as usize;
-                                        out_idx = out_next.offset_from(out_ptr_start) as usize;
-                                        return (DecompressResult::BadData, in_idx, out_idx);
-                                    }
-                                } else {
-                                    in_idx = in_next.offset_from(in_ptr_start) as usize;
-                                    out_idx = out_next.offset_from(out_ptr_start) as usize;
-                                    return (DecompressResult::BadData, in_idx, out_idx);
-                                }
-                            }
-
-                            let saved_bitbuf = bitbuf;
-                            let total_bits = entry & 0xFF;
-                            bitbuf >>= total_bits;
-                            bitsleft -= total_bits;
-
-                            if (entry as i32) < 0 {
-                                *out_next = (entry >> 16) as u8;
-                                out_next = out_next.add(1);
-                            } else {
-                                let mut length = (entry >> 16) as usize;
-                                let len = (entry >> 8) & 0xFF;
-                                let extra_bits = total_bits - len;
-                                length +=
-                                    ((saved_bitbuf >> len) as usize) & ((1usize << extra_bits) - 1);
-
-                                debug_assert!(bitsleft >= 28);
-
-                                let mut off_entry =
-                                    *offset_table.add((bitbuf as usize) & offset_tablemask);
-
-                                if off_entry & HUFFDEC_EXCEPTIONAL != 0 {
-                                    if off_entry & HUFFDEC_SUBTABLE_POINTER != 0 {
-                                        let main_bits = off_entry & 0xFF;
-                                        bitbuf >>= main_bits;
-                                        bitsleft -= main_bits;
-                                        let subtable_idx = (off_entry >> 16) as usize;
-                                        let subtable_bits = (off_entry >> 8) & 0x3F;
-                                        let sub_mask = (1usize << subtable_bits) - 1;
-                                        off_entry = *offset_table
-                                            .add(subtable_idx + ((bitbuf as usize) & sub_mask));
-                                        if off_entry & HUFFDEC_EXCEPTIONAL != 0 {
+                                        if entry & HUFFDEC_SUBTABLE_POINTER != 0 {
+                                            let main_bits = entry & 0xFF;
+                                            bitbuf >>= main_bits;
+                                            bitsleft -= main_bits;
+                                            let subtable_idx = (entry >> 16) as usize;
+                                            let subtable_bits = (entry >> 8) & 0x3F;
+                                            let sub_mask = (1usize << subtable_bits) - 1;
+                                            entry = *litlen_table
+                                                .add(subtable_idx + ((bitbuf as usize) & sub_mask));
+                                            if entry & HUFFDEC_EXCEPTIONAL != 0 {
+                                                if entry & HUFFDEC_END_OF_BLOCK != 0 {
+                                                    bitbuf >>= entry & 0xFF;
+                                                    bitsleft -= entry & 0xFF;
+                                                    eob_found = true;
+                                                    break;
+                                                }
+                                                in_idx = in_next.offset_from(in_ptr_start) as usize;
+                                                out_idx =
+                                                    out_next.offset_from(out_ptr_start) as usize;
+                                                return (DecompressResult::BadData, in_idx, out_idx);
+                                            }
+                                            is_subtable_lit = (entry as i32) < 0;
+                                        } else {
                                             in_idx = in_next.offset_from(in_ptr_start) as usize;
                                             out_idx = out_next.offset_from(out_ptr_start) as usize;
                                             return (DecompressResult::BadData, in_idx, out_idx);
                                         }
+                                    }
+
+                                    let saved_bitbuf = bitbuf;
+                                    let total_bits = entry & 0xFF;
+                                    bitbuf >>= total_bits;
+                                    bitsleft -= total_bits;
+
+                                    if is_subtable_lit {
+                                        *out_next = (entry >> 16) as u8;
+                                        out_next = out_next.add(1);
                                     } else {
-                                        in_idx = in_next.offset_from(in_ptr_start) as usize;
-                                        out_idx = out_next.offset_from(out_ptr_start) as usize;
-                                        return (DecompressResult::BadData, in_idx, out_idx);
+                                        let mut length = (entry >> 16) as usize;
+                                        let len = (entry >> 8) & 0xFF;
+                                        let extra_bits = total_bits - len;
+                                        length += ((saved_bitbuf >> len) as usize)
+                                            & ((1usize << extra_bits) - 1);
+
+                                        if bitsleft < 28 {
+                                            let word = u64::from_le(
+                                                (in_next as *const u64).read_unaligned(),
+                                            );
+                                            bitbuf |= word << bitsleft;
+                                            in_next = in_next.add(((63 - bitsleft) >> 3) as usize);
+                                            bitsleft |= 56;
+                                        }
+
+                                        let mut off_entry =
+                                            *offset_table.add((bitbuf as usize) & offset_tablemask);
+
+                                        if off_entry & HUFFDEC_EXCEPTIONAL != 0 {
+                                            if off_entry & HUFFDEC_SUBTABLE_POINTER != 0 {
+                                                let main_bits = off_entry & 0xFF;
+                                                bitbuf >>= main_bits;
+                                                bitsleft -= main_bits;
+                                                let subtable_idx = (off_entry >> 16) as usize;
+                                                let subtable_bits = (off_entry >> 8) & 0x3F;
+                                                let sub_mask = (1usize << subtable_bits) - 1;
+                                                off_entry = *offset_table.add(
+                                                    subtable_idx + ((bitbuf as usize) & sub_mask),
+                                                );
+                                                if off_entry & HUFFDEC_EXCEPTIONAL != 0 {
+                                                    in_idx =
+                                                        in_next.offset_from(in_ptr_start) as usize;
+                                                    out_idx =
+                                                        out_next.offset_from(out_ptr_start) as usize;
+                                                    return (
+                                                        DecompressResult::BadData,
+                                                        in_idx,
+                                                        out_idx,
+                                                    );
+                                                }
+                                            } else {
+                                                in_idx = in_next.offset_from(in_ptr_start) as usize;
+                                                out_idx =
+                                                    out_next.offset_from(out_ptr_start) as usize;
+                                                return (DecompressResult::BadData, in_idx, out_idx);
+                                            }
+                                        }
+
+                                        let saved_off = bitbuf;
+                                        let total_off_bits = off_entry & 0xFF;
+                                        bitbuf >>= total_off_bits;
+                                        bitsleft -= total_off_bits;
+
+                                        let mut offset = (off_entry >> 16) as usize;
+                                        let off_len = (off_entry >> 8) & 0xFF;
+                                        let extra_off_bits = total_off_bits - off_len;
+                                        offset += ((saved_off >> off_len) as usize)
+                                            & ((1usize << extra_off_bits) - 1);
+
+                                        let current_out_idx =
+                                            out_next.offset_from(out_ptr_start) as usize;
+                                        if offset > current_out_idx {
+                                            in_idx = in_next.offset_from(in_ptr_start) as usize;
+                                            return (
+                                                DecompressResult::BadData,
+                                                in_idx,
+                                                current_out_idx,
+                                            );
+                                        }
+
+                                        if offset >= 8 && length <= 16 {
+                                            let src = out_next.sub(offset);
+                                            let a = (src as *const u64).read_unaligned();
+                                            (out_next as *mut u64).write_unaligned(a);
+                                            if length > 8 {
+                                                let b =
+                                                    (src.add(8) as *const u64).read_unaligned();
+                                                (out_next.add(8) as *mut u64).write_unaligned(b);
+                                            }
+                                        } else if offset == 1 && length <= 16 {
+                                            let pat = (*out_next.sub(1) as u64)
+                                                .wrapping_mul(0x0101_0101_0101_0101);
+                                            (out_next as *mut u64).write_unaligned(pat);
+                                            if length > 8 {
+                                                (out_next.add(8) as *mut u64).write_unaligned(pat);
+                                            }
+                                        } else {
+                                            copy_match_fast(out_next, offset, length);
+                                        }
+                                        out_next = out_next.add(length);
                                     }
                                 }
-
-                                let saved_off = bitbuf;
-                                let total_off_bits = off_entry & 0xFF;
-                                bitbuf >>= total_off_bits;
-                                bitsleft -= total_off_bits;
-
-                                let mut offset = (off_entry >> 16) as usize;
-                                let off_len = (off_entry >> 8) & 0xFF;
-                                let extra_off_bits = total_off_bits - off_len;
-                                offset += ((saved_off >> off_len) as usize)
-                                    & ((1usize << extra_off_bits) - 1);
-
-                                let current_out_idx = out_next.offset_from(out_ptr_start) as usize;
-                                if offset > current_out_idx {
-                                    in_idx = in_next.offset_from(in_ptr_start) as usize;
-                                    return (DecompressResult::BadData, in_idx, current_out_idx);
-                                }
-
-                                copy_match_fast(out_next, offset, length);
-                                out_next = out_next.add(length);
-                            }
-                        }
 
                         in_idx = in_next.offset_from(in_ptr_start) as usize;
                         out_idx = out_next.offset_from(out_ptr_start) as usize;

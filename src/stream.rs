@@ -262,7 +262,7 @@ impl<W: Write + Send> Write for DeflateEncoder<W> {
 
 impl<W: Write + Send> Drop for DeflateEncoder<W> {
     fn drop(&mut self) {
-        if self.writer.is_some() && !self.failed {
+        if self.writer.is_some() && !self.failed && !std::thread::panicking() {
             let _ = self.flush_buffer(true);
         }
     }
@@ -360,6 +360,7 @@ impl<R: Read> Read for DeflateDecoder<R> {
             }
             if self.input_cap == self.input_buffer.len() {
                 if self.input_buffer.len() >= 1024 * 1024 {
+                    self.failed = true;
                     return Err(io::Error::other("input buffer full"));
                 }
                 self.input_buffer.resize(self.input_buffer.len() * 2, 0);

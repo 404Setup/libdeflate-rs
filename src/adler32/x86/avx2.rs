@@ -7,7 +7,7 @@ use core::arch::x86_64::*;
 use super::{AVX_BLOCK_SIZE, VNNI_AVX2_BLOCK_SIZE, hsum_epi32_avx2, hsum_epi32_avx2_u64, hsum_epi32_sse2};
 use crate::adler32::{reduce_mod_65521, reduce_mod_65521_u64};
 
-#[inline(never)]
+#[inline]
 #[target_feature(enable = "avx2")]
 pub unsafe fn adler32_x86_avx2(adler: u32, p: &[u8]) -> u32 {
     let mut s1 = adler & 0xFFFF;
@@ -15,6 +15,45 @@ pub unsafe fn adler32_x86_avx2(adler: u32, p: &[u8]) -> u32 {
 
     let mut ptr = p.as_ptr();
     let mut len = p.len();
+
+    if len < 32 {
+        adler32_tail!(s1, s2, ptr, len);
+        return (reduce_mod_65521(s2) << 16) | reduce_mod_65521(s1);
+    }
+
+    if len < 128 {
+        let weights = _mm256_set_epi8(
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+            11, 12, 13, 14, 15, 16,
+        );
+        let ones_i16 = _mm256_set1_epi16(1);
+        let v_zero = _mm256_setzero_si256();
+        let n_rounded = len & !31;
+        s2 += s1 * n_rounded as u32;
+        let mut v_s1 = v_zero;
+        let mut v_s1_sums = v_zero;
+        let mut m_rem = v_zero;
+        let mut chunk_n = n_rounded;
+        while chunk_n >= 32 {
+            let d = _mm256_loadu_si256(ptr as *const __m256i);
+            v_s1_sums = _mm256_add_epi32(v_s1_sums, v_s1);
+            v_s1 = _mm256_add_epi32(v_s1, _mm256_sad_epu8(d, v_zero));
+            m_rem = _mm256_add_epi16(m_rem, _mm256_maddubs_epi16(d, weights));
+            ptr = ptr.add(32);
+            chunk_n -= 32;
+        }
+        len -= n_rounded;
+        let v_s2 = _mm256_add_epi32(
+            _mm256_madd_epi16(m_rem, ones_i16),
+            _mm256_slli_epi32(v_s1_sums, 5),
+        );
+        let s1_lo = hsum_epi32_sse2(_mm256_extracti128_si256(v_s1, 0));
+        let s1_hi = hsum_epi32_sse2(_mm256_extracti128_si256(v_s1, 1));
+        s1 += s1_lo + s1_hi;
+        s2 += hsum_epi32_avx2(v_s2) + (s1_lo << 4);
+        adler32_tail!(s1, s2, ptr, len);
+        return (reduce_mod_65521(s2) << 16) | reduce_mod_65521(s1);
+    }
 
     if len >= 32 {
         if len > 2048 {

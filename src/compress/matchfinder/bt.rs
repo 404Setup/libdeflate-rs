@@ -29,23 +29,26 @@ impl MatchVisitor for BestMatchVisitor {
     }
 }
 
-struct AllMatchesVisitor<'a> {
-    matches: &'a mut Vec<(u16, u16)>,
+struct PackedMatchesVisitor<'a> {
+    out: &'a mut Vec<u32>,
     best_len: usize,
+    best_offset: usize,
 }
 
-impl MatchVisitor for AllMatchesVisitor<'_> {
+impl MatchVisitor for PackedMatchesVisitor<'_> {
     #[inline(always)]
     fn on_hash3_match(&mut self, len: usize, offset: usize) {
         self.best_len = len;
-        self.matches.push((len as u16, offset as u16));
+        self.best_offset = offset;
+        self.out.push((len as u32) | ((offset as u32) << 16));
     }
 
     #[inline(always)]
     fn on_match(&mut self, len: usize, offset: usize) {
         if len > self.best_len {
             self.best_len = len;
-            self.matches.push((len as u16, offset as u16));
+            self.best_offset = offset;
+            self.out.push((len as u32) | ((offset as u32) << 16));
         }
     }
 }
@@ -64,6 +67,7 @@ pub struct BtMatchFinder {
     pub hash4_tab: Vec<i32>,
     pub child_tab: Vec<[i32; 2]>,
     pub base_offset: usize,
+    min_cut_len: usize,
     pub(super) match_len: MatchLenStrategy,
 }
 
@@ -80,6 +84,7 @@ impl BtMatchFinder {
             hash4_tab: vec![-1; 1 << 16],
             child_tab: vec![[0; 2]; MATCHFINDER_WINDOW_SIZE],
             base_offset: 0,
+            min_cut_len: usize::MAX,
             match_len: get_match_len_strategy(),
         }
     }
@@ -88,6 +93,7 @@ impl BtMatchFinder {
         self.hash3_tab.fill([-1; 2]);
         self.hash4_tab.fill(-1);
         self.base_offset = 0;
+        self.min_cut_len = usize::MAX;
     }
 
     pub fn prepare(&mut self, len: usize) {
@@ -110,24 +116,57 @@ impl BtMatchFinder {
         max_depth: usize,
         mut visitor: V,
     ) -> V {
-        if pos.checked_add(4).is_none_or(|end| end > data.len()) {
+        if pos.checked_add(3).is_none_or(|end| end > data.len()) {
             return visitor;
         }
 
         let src = data.as_ptr().add(pos);
+        let abs_pos = self.base_offset + pos;
+        let min_valid_pos = self
+            .base_offset
+            .max(abs_pos.saturating_sub(MATCHFINDER_WINDOW_SIZE - 1)) as i32;
+
+        if pos + 4 > data.len() {
+            let v3 = (src.read() as u32)
+                | ((src.add(1).read() as u32) << 8)
+                | ((src.add(2).read() as u32) << 16);
+            let h3 = (v3.wrapping_mul(0x1E35A7BD) >> 17) as usize;
+            let h3_entry = self.hash3_tab.get_unchecked_mut(h3);
+            let cur_node_3 = h3_entry[0];
+            let cur_node_3_2 = h3_entry[1];
+            *h3_entry = [abs_pos as i32, cur_node_3];
+            if cur_node_3 >= min_valid_pos {
+                let p_abs = cur_node_3 as usize;
+                let match_ptr = data.as_ptr().add(p_abs - self.base_offset);
+                if *match_ptr == *src
+                    && *match_ptr.add(1) == *src.add(1)
+                    && *match_ptr.add(2) == *src.add(2)
+                {
+                    visitor.on_hash3_match(3, abs_pos - p_abs);
+                    return visitor;
+                }
+            }
+            if cur_node_3_2 >= min_valid_pos {
+                let p2_abs = cur_node_3_2 as usize;
+                let match_ptr_2 = data.as_ptr().add(p2_abs - self.base_offset);
+                if *match_ptr_2 == *src
+                    && *match_ptr_2.add(1) == *src.add(1)
+                    && *match_ptr_2.add(2) == *src.add(2)
+                {
+                    visitor.on_hash3_match(3, abs_pos - p2_abs);
+                }
+            }
+            return visitor;
+        }
+
         let val = src.cast::<u32>().read_unaligned().to_le();
         let h3 = ((val & 0xFFFFFF).wrapping_mul(0x1E35A7BD) >> 17) as usize;
         let h4 = (val.wrapping_mul(0x1E35A7BD) >> 16) as usize;
 
-        let abs_pos = self.base_offset + pos;
         let h3_entry = self.hash3_tab.get_unchecked_mut(h3);
         let cur_node_3 = h3_entry[0];
         let cur_node_3_2 = h3_entry[1];
         *h3_entry = [abs_pos as i32, cur_node_3];
-
-        let min_valid_pos = self
-            .base_offset
-            .max(abs_pos.saturating_sub(MATCHFINDER_WINDOW_SIZE - 1)) as i32;
 
         if cur_node_3 >= min_valid_pos {
             let p_abs = cur_node_3 as usize;
@@ -164,18 +203,23 @@ impl BtMatchFinder {
         let mut depth_remaining = max_depth;
         let mut pending_lt = root_ptr;
         let mut pending_gt = root_ptr.add(1);
+        let mut best_lt_len = 0usize;
+        let mut best_gt_len = 0usize;
         let max_len_clamped = min(max_len, data.len() - pos);
         let stop_len = min(nice_len, max_len_clamped);
+        let min_cut_len = self.min_cut_len;
 
         loop {
             let p_abs = cur_node as usize;
             let p_ptr = child_base.add((p_abs & (MATCHFINDER_WINDOW_SIZE - 1)) * 2);
             let match_ptr = data.as_ptr().add(p_abs - self.base_offset);
 
-            let len = match_len_fast::<M>(match_ptr, src, max_len_clamped, 0);
+            let skip = min(min(best_lt_len, best_gt_len), min_cut_len);
+            let len = match_len_fast::<M>(match_ptr, src, max_len_clamped, skip);
             visitor.on_match(len, abs_pos - p_abs);
 
             if len >= stop_len {
+                self.min_cut_len = min_cut_len.min(len);
                 *pending_lt = *p_ptr;
                 *pending_gt = *p_ptr.add(1);
                 return visitor;
@@ -184,10 +228,12 @@ impl BtMatchFinder {
             if *match_ptr.add(len) < *src.add(len) {
                 *pending_lt = cur_node;
                 pending_lt = p_ptr.add(1);
+                best_lt_len = len;
                 cur_node = *pending_lt;
             } else {
                 *pending_gt = cur_node;
                 pending_gt = p_ptr;
+                best_gt_len = len;
                 cur_node = *pending_gt;
             }
 
@@ -278,18 +324,18 @@ impl BtMatchFinder {
         });
     }
 
-    pub fn find_matches(
+    pub fn find_matches_packed(
         &mut self,
         data: &[u8],
         pos: usize,
         max_depth: usize,
         nice_len: usize,
-        matches: &mut Vec<(u16, u16)>,
+        out: &mut Vec<u32>,
     ) -> (usize, usize) {
-        matches.clear();
-        let visitor = AllMatchesVisitor {
-            matches,
+        let visitor = PackedMatchesVisitor {
+            out,
             best_len: 2,
+            best_offset: 0,
         };
         let visitor = dispatch_match_len!(self.match_len, M => unsafe {
             self.advance_one_byte_generic::<M, _>(
@@ -301,8 +347,8 @@ impl BtMatchFinder {
                 visitor,
             )
         });
-        if let Some(&(len, offset)) = visitor.matches.last() {
-            (len as usize, offset as usize)
+        if visitor.best_len >= 3 {
+            (visitor.best_len, visitor.best_offset)
         } else {
             (0, 0)
         }
@@ -361,16 +407,47 @@ mod tests {
             data.extend_from_slice(b"____");
             bt.prepare(data.len());
             bt.find_match(&data, 0, 32, 258);
-            let (best_len, best_off) = bt.find_matches(&data, 8, 32, 258, &mut matches);
+            let (best_len, best_off) = bt.find_matches_packed(&data, 8, 32, 258, &mut matches);
             assert_eq!((best_len, best_off), (3, 8));
-            assert_eq!(matches, vec![(3, 8)]);
+            assert_eq!(matches, vec![3u32 | (8u32 << 16)]);
         } else {
             let data = b"abcX____abcY____";
             bt.prepare(data.len());
             bt.find_match(data, 0, 32, 258);
-            let (best_len, best_off) = bt.find_matches(data, 8, 32, 258, &mut matches);
+            let (best_len, best_off) = bt.find_matches_packed(data, 8, 32, 258, &mut matches);
             assert_eq!((best_len, best_off), (3, 8));
-            assert_eq!(matches, vec![(3, 8)]);
+            assert_eq!(matches, vec![3u32 | (8u32 << 16)]);
+        }
+    }
+
+    #[test]
+    fn test_bt_trailing_len3_and_prefix_skip_parity() {
+        let mut bt = BtMatchFinder::new();
+        let data = b"XYZ___12345___XYZ";
+        bt.prepare(data.len());
+        for pos in 0..data.len() - 3 {
+            bt.find_match(data, pos, 32, 258);
+        }
+        assert_eq!(bt.find_match(data, data.len() - 3, 32, 258), (3, 14));
+
+        // Force an early cutoff at nice_len=8 with differing tails beyond byte 8,
+        // then query with nice_len=64 to confirm min_cut_len prevents invalid prefix skipping.
+        let mut bt2 = BtMatchFinder::new();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"AAAAAAAAa000!"); // idx 0: byte 8 = 'a'
+        buf.extend_from_slice(b"AAAAAAAAb000!"); // idx 13: byte 8 = 'b', left/right of idx 0
+        buf.extend_from_slice(b"AAAAAAAAb111!"); // idx 26: byte 8 = 'b', > idx 13
+        buf.extend_from_slice(b"AAAAAAAAa555!"); // idx 39: stops at nice_len=8 against idx 0
+        buf.extend_from_slice(b"AAAAAAAAa555?"); // idx 52: full query with nice_len=64
+        bt2.prepare(buf.len());
+        let mut pos = 0;
+        while pos < buf.len() {
+            let nl = if pos == 39 { 8 } else { 64 };
+            let (l, o) = bt2.find_match(&buf, pos, 64, nl);
+            if pos == 52 {
+                assert_eq!((l, o), (12, 13));
+            }
+            pos += 1;
         }
     }
 }

@@ -242,3 +242,83 @@ fn test_near_optimal_multiblock_roundtrip() {
     assert_eq!(res, libdeflate::compress::CompressResult::Success);
     assert!(est > 0);
 }
+
+#[test]
+fn test_parallel_compress_to_size_exact_match() {
+    use libdeflate::compress::{CompressResult, Compressor as RawCompressor, FlushMode};
+    use std::mem::MaybeUninit;
+
+    for size in [384 * 1024 + 17, 500 * 1024] {
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let words: [&[u8]; 8] = [
+            b"deflate ", b"huffman ", b"window ", b"stream ", b"block ", b"offset ", b"length ",
+            b"match\n",
+        ];
+        let mut data = Vec::with_capacity(size);
+        while data.len() < size {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let w = words[(rng as usize) & 7];
+            let take = w.len().min(size - data.len());
+            data.extend_from_slice(&w[..take]);
+        }
+
+        let bound = RawCompressor::deflate_compress_bound(size) + 64;
+        let mut out = vec![MaybeUninit::uninit(); bound];
+        for level in 0..=12 {
+            let mut c1 = RawCompressor::new(level);
+            let (res1, actual, _) = c1.compress(&data, &mut out, FlushMode::Finish);
+            assert_eq!(res1, CompressResult::Success);
+
+            let mut c2 = RawCompressor::new(level);
+            let (res2, estimated) = c2.compress_to_size(&data, true);
+            assert_eq!(res2, CompressResult::Success);
+            assert_eq!(
+                actual, estimated,
+                "size={size} level={level}: compress={actual} vs compress_to_size={estimated}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_parallel_flush_none_above_threshold() {
+    use libdeflate::compress::{CompressResult, Compressor as RawCompressor, FlushMode};
+    use std::mem::MaybeUninit;
+
+    let size = 384 * 1024 + 17;
+    let data: Vec<u8> = (0..size)
+        .map(|i: usize| (i.wrapping_mul(31) % 251) as u8)
+        .collect();
+    let mut comp = RawCompressor::new(1);
+    let mut out = vec![MaybeUninit::uninit(); RawCompressor::deflate_compress_bound(size) + 64];
+    let (res, written, valid_bits) = comp.compress(&data, &mut out, FlushMode::None);
+    assert_eq!(res, CompressResult::Success);
+    assert!(valid_bits < 8);
+
+    let mut stream =
+        unsafe { std::slice::from_raw_parts(out.as_ptr().cast::<u8>(), written).to_vec() };
+    let mut bitbuf = 0u32;
+    let mut bitcount = valid_bits;
+    if bitcount > 0 {
+        bitbuf = stream.pop().unwrap() as u32 & ((1u32 << bitcount) - 1);
+    }
+    bitbuf |= 3u32 << bitcount;
+    bitcount += 10;
+    while bitcount > 0 {
+        stream.push((bitbuf & 0xFF) as u8);
+        bitbuf >>= 8;
+        bitcount = bitcount.saturating_sub(8);
+    }
+
+    let mut decoded = vec![0u8; size];
+    assert_eq!(
+        libdeflater::Decompressor::new()
+            .deflate_decompress(&stream, &mut decoded)
+            .unwrap(),
+        size
+    );
+    assert_eq!(decoded, data);
+}
+

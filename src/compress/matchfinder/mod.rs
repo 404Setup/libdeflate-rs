@@ -7,8 +7,6 @@ pub use self::bt::BtMatchFinder;
 pub use self::hash_chain::MatchFinder;
 pub use self::ht::HtMatchFinder;
 
-pub const MATCHFINDER_HASH_ORDER: usize = 15;
-pub const MATCHFINDER_HASH_SIZE: usize = 1 << MATCHFINDER_HASH_ORDER;
 pub const MATCHFINDER_WINDOW_SIZE: usize = 32768;
 
 macro_rules! dispatch_match_len {
@@ -17,7 +15,8 @@ macro_rules! dispatch_match_len {
         #[cfg(all(
             target_arch = "x86_64",
             target_feature = "avx512vl",
-            target_feature = "avx512bw"
+            target_feature = "avx512bw",
+            target_feature = "avx2"
         ))]
         {
             let _ = $strategy;
@@ -27,7 +26,8 @@ macro_rules! dispatch_match_len {
         #[cfg(all(
             target_arch = "x86_64",
             not(target_feature = "avx512vl"),
-            target_feature = "avx512bw"
+            target_feature = "avx512bw",
+            target_feature = "avx2"
         ))]
         {
             let _ = $strategy;
@@ -36,7 +36,7 @@ macro_rules! dispatch_match_len {
         }
         #[cfg(all(
             target_arch = "x86_64",
-            not(target_feature = "avx512bw"),
+            not(all(target_feature = "avx512bw", target_feature = "avx2")),
             target_feature = "avx2"
         ))]
         {
@@ -50,12 +50,19 @@ macro_rules! dispatch_match_len {
             type $m = NeonStrategy;
             $body
         }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            let _ = $strategy;
+            type $m = WasmSimd128Strategy;
+            $body
+        }
         #[cfg(not(any(
             all(
                 target_arch = "x86_64",
-                any(target_feature = "avx2", target_feature = "avx512bw")
+                target_feature = "avx2"
             ),
-            all(target_arch = "aarch64", target_feature = "neon")
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128")
         )))]
         match $strategy {
             MatchLenStrategy::Scalar => {
@@ -116,13 +123,13 @@ pub trait MatchFinderTrait {
             self.skip_match(data, pos + i, max_depth, nice_len);
         }
     }
-    fn find_matches(
+    fn find_matches_packed(
         &mut self,
         data: &[u8],
         pos: usize,
         max_depth: usize,
         nice_len: usize,
-        matches: &mut Vec<(u16, u16)>,
+        out: &mut Vec<u32>,
     ) -> (usize, usize);
 }
 
@@ -131,7 +138,7 @@ macro_rules! impl_matchfinder_trait {
      find_match($self:ident, $d:ident, $p:ident, $md:ident, $nl:ident) $fm_body:block,
      skip_match($self2:ident, $sd:ident, $sp:ident, $smd:ident, $snl:ident) $sm_body:block,
      skip_positions($self3:ident, $spd:ident, $spp:ident, $spc:ident, $spmd:ident, $spnl:ident) $sp_body:block,
-     find_matches($self4:ident, $fmd:ident, $fmp:ident, $fmmd:ident, $fmnl:ident, $fmm:ident) $fm_matches_body:block
+     find_matches_packed($self5:ident, $fpd:ident, $fpp:ident, $fpmd:ident, $fpnl:ident, $fpo:ident) $fp_body:block
     ) => {
         impl MatchFinderTrait for $t {
             fn prepare(&mut self, len: usize) {
@@ -167,15 +174,15 @@ macro_rules! impl_matchfinder_trait {
                 $sp_body
             }
 
-            fn find_matches(
-                &mut $self4,
-                $fmd: &[u8],
-                $fmp: usize,
-                $fmmd: usize,
-                $fmnl: usize,
-                $fmm: &mut Vec<(u16, u16)>,
+            fn find_matches_packed(
+                &mut $self5,
+                $fpd: &[u8],
+                $fpp: usize,
+                $fpmd: usize,
+                $fpnl: usize,
+                $fpo: &mut Vec<u32>,
             ) -> (usize, usize) {
-                $fm_matches_body
+                $fp_body
             }
         }
     };
@@ -192,8 +199,8 @@ impl_matchfinder_trait!(
     skip_positions(self, data, pos, count, _max_depth, _nice_len) {
         self.skip_positions(data, pos, count);
     },
-    find_matches(self, data, pos, max_depth, nice_len, matches) {
-        self.find_matches(data, pos, max_depth, nice_len, matches)
+    find_matches_packed(self, data, pos, max_depth, nice_len, out) {
+        self.find_matches_packed(data, pos, max_depth, nice_len, out)
     }
 );
 
@@ -208,11 +215,10 @@ impl_matchfinder_trait!(
     skip_positions(self, data, pos, count, _max_depth, _nice_len) {
         self.skip_positions(data, pos, count);
     },
-    find_matches(self, data, pos, _max_depth, _nice_len, matches) {
+    find_matches_packed(self, data, pos, _max_depth, _nice_len, out) {
         let (len, offset) = self.find_match(data, pos);
-        matches.clear();
         if len >= 3 {
-            matches.push((len as u16, offset as u16));
+            out.push((len as u32) | ((offset as u32) << 16));
             (len, offset)
         } else {
             (0, 0)
@@ -231,8 +237,8 @@ impl_matchfinder_trait!(
     skip_positions(self, data, pos, count, max_depth, nice_len) {
         self.skip_positions(data, pos, count, max_depth, nice_len);
     },
-    find_matches(self, data, pos, max_depth, nice_len, matches) {
-        self.find_matches(data, pos, max_depth, nice_len, matches)
+    find_matches_packed(self, data, pos, max_depth, nice_len, out) {
+        self.find_matches_packed(data, pos, max_depth, nice_len, out)
     }
 );
 
@@ -256,13 +262,13 @@ mod tests {
         }
 
         let (len1, offset1) = mf1.find_match(data, 5, max_depth, 258);
-        let (len2, offset2) = mf2.find_matches(data, 5, max_depth, 258, &mut matches);
+        let (len2, offset2) = mf2.find_matches_packed(data, 5, max_depth, 258, &mut matches);
 
         assert_eq!(len1, len2);
         assert_eq!(offset1, offset2);
         assert_eq!(len1, 10);
         assert_eq!(offset1, 5);
-        assert_eq!(matches.last(), Some(&(10, 5)));
+        assert_eq!(matches.last(), Some(&(10u32 | (5u32 << 16))));
     }
 
     #[test]
