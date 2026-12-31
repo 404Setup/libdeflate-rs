@@ -112,6 +112,21 @@ pub(super) unsafe fn hsum_epi32_sse2(v: __m128i) -> u32 {
     _mm_cvtsi128_si32(v32) as u32
 }
 
+#[target_feature(enable = "sse2")]
+pub(super) unsafe fn hsum_epi64_sse2(v: __m128i) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        (_mm_cvtsi128_si64(v) as u64)
+            .wrapping_add(_mm_cvtsi128_si64(_mm_unpackhi_epi64(v, v)) as u64)
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        let mut out = [0u64; 2];
+        _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, v);
+        out[0].wrapping_add(out[1])
+    }
+}
+
 #[target_feature(enable = "avx2")]
 pub(super) unsafe fn hsum_epi32_avx2(v: __m256i) -> u32 {
     let v128 = _mm_add_epi32(
@@ -176,7 +191,7 @@ mod tests {
     #[test]
     fn test_adler32_tail_lengths_0_to_64() {
         let data: Vec<u8> = (0..128).map(|i| (i * 37 + 0xA5) as u8).collect();
-        let ff = vec![0xFFu8; 128];
+        let ff = [0xFFu8; 128];
         for seed in [0u32, 1, 0xFFFF_FFFF] {
             for len in 0..=64 {
                 assert_eq!(

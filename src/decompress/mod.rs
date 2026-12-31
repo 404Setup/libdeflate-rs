@@ -16,7 +16,7 @@ mod tables;
 use crate::common::*;
 use std::cmp::min;
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 mod x86;
 
 pub use self::tables::{
@@ -299,6 +299,11 @@ impl Decompressor {
                     let skip = self.bitsleft & 7;
                     self.bitbuf >>= skip;
                     self.bitsleft -= skip;
+                    if self.bitsleft == 0 {
+                        self.bitbuf = 0;
+                    } else if self.bitsleft < 64 {
+                        self.bitbuf &= (1u64 << self.bitsleft) - 1;
+                    }
                     // Buffered bytes may come from an earlier streaming call.
                     while self.bitsleft < 32 && in_idx < input.len() {
                         self.bitbuf |= (input[in_idx] as u64) << self.bitsleft;
@@ -561,7 +566,7 @@ mod tests {
 
     #[test]
     fn test_block_body_offset_extra_bits_and_rollback() {
-        let bits: u64 = 0b01100 | (0b10 << 5) | (0 << 7);
+        let bits: u64 = 0b01100 | (0b10 << 5);
         let input = (bits as u16).to_le_bytes();
 
         let mut d = Decompressor::new();
@@ -632,7 +637,7 @@ mod tests {
         d.lens[257..257 + 10].copy_from_slice(&off_lens[..10]);
         assert!(d.build_offset_decode_table(257, 10));
 
-        let bits: u64 = 0x0FF | (0b10 << 9) | (0 << 11);
+        let bits: u64 = 0x0FF | (0b10 << 9);
         let input = (bits as u16).to_le_bytes();
 
         d.is_final_block = true;

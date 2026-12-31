@@ -286,8 +286,13 @@ impl Compressor {
             }
             let chunk_bound = Self::deflate_compress_bound(chunk_size).saturating_add(5);
             if self.output_buffers.len() < num_chunks {
-                self.output_buffers
-                    .reserve(num_chunks - self.output_buffers.len());
+                if self
+                    .output_buffers
+                    .try_reserve(num_chunks - self.output_buffers.len())
+                    .is_err()
+                {
+                    return (CompressResult::InsufficientSpace, 0, 0);
+                }
                 while self.output_buffers.len() < num_chunks {
                     let mut buf = Vec::new();
                     if buf.try_reserve_exact(chunk_bound).is_err() {
@@ -325,8 +330,7 @@ impl Compressor {
                         let bound = Self::deflate_compress_bound(chunk.len()).saturating_add(5);
                         buf.clear();
                         if buf.capacity() < bound {
-                            buf.try_reserve_exact(bound - buf.capacity())
-                                .map_err(io::Error::other)?;
+                            buf.try_reserve_exact(bound).map_err(io::Error::other)?;
                         }
 
                         let buf_uninit = &mut buf.spare_capacity_mut()[..bound];

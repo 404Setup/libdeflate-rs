@@ -104,6 +104,7 @@ impl BtMatchFinder {
 
     pub fn advance(&mut self, len: usize) {
         self.base_offset += len;
+        self.min_cut_len = usize::MAX;
     }
 
     #[inline(always)]
@@ -260,7 +261,7 @@ impl BtMatchFinder {
         nice_len: usize,
     ) -> (usize, usize) {
         let visitor = BestMatchVisitor {
-            best_len: 0,
+            best_len: 2,
             best_offset: 0,
         };
         let visitor = dispatch_match_len!(self.match_len, M => unsafe {
@@ -273,7 +274,11 @@ impl BtMatchFinder {
                 visitor,
             )
         });
-        (visitor.best_len, visitor.best_offset)
+        if visitor.best_len >= 3 {
+            (visitor.best_len, visitor.best_offset)
+        } else {
+            (0, 0)
+        }
     }
 
     pub fn skip_match(&mut self, data: &[u8], pos: usize, max_depth: usize, nice_len: usize) {
@@ -449,5 +454,40 @@ mod tests {
             }
             pos += 1;
         }
+    }
+
+    #[test]
+    fn test_bt_find_match_rejects_short_hash4_collisions() {
+        // With an odd multiplier, holding bytes 0..2 fixed permutes the upper 16 hash bits,
+        // whereas holding byte 0 fixed yields 255 collisions with a 1-byte matching prefix.
+        let h4 = |b: [u8; 4]| (u32::from_le_bytes(b).wrapping_mul(0x1E35A7BD) >> 16) as usize;
+        let base = [b'A', 0u8, 0u8, 0u8];
+        let target_h4 = h4(base);
+        let mut collide_len1 = None;
+        'outer: for c in 0u8..=255 {
+            for d in 0u8..=255 {
+                let cand = [b'A', 1u8, c, d];
+                if h4(cand) == target_h4 {
+                    collide_len1 = Some(cand);
+                    break 'outer;
+                }
+            }
+        }
+        let cand = collide_len1.expect("16-bit hash4 must have a 1-byte-prefix collision");
+        let mut data = Vec::new();
+        data.extend_from_slice(&base);
+        data.extend_from_slice(b"____");
+        data.extend_from_slice(&cand);
+        data.extend_from_slice(b"____");
+
+        let mut bt = BtMatchFinder::new();
+        bt.prepare(data.len());
+        assert_eq!(bt.find_match(&data, 0, 32, 258), (0, 0));
+        assert_eq!(bt.find_match(&data, 8, 32, 258), (0, 0));
+
+        // Verify advance() resets min_cut_len for subsequent blocks.
+        bt.min_cut_len = 4;
+        bt.advance(data.len());
+        assert_eq!(bt.min_cut_len, usize::MAX);
     }
 }

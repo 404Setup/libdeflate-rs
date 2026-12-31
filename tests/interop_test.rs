@@ -5,17 +5,17 @@ fn generate_test_data(size: usize, pattern: u8) -> Vec<u8> {
     } else if pattern == 1 {
         // Random uncompressible noise
         let mut state = 12345u32;
-        for j in 0..size {
+        for byte in &mut data {
             state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-            data[j] = (state >> 24) as u8;
+            *byte = (state >> 24) as u8;
         }
     } else {
         // Minecraft-style mixed data
-        for i in 0..size {
+        for (i, byte) in data.iter_mut().enumerate() {
             if i % 100 < 5 {
-                data[i] = i as u8;
+                *byte = i as u8;
             } else {
-                data[i] = 0;
+                *byte = 0;
             }
         }
     }

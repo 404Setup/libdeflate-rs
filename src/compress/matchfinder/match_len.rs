@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+#[cfg(target_arch = "x86_64")]
 use std::cmp::min;
 
 #[cfg(target_arch = "aarch64")]

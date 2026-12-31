@@ -16,7 +16,7 @@ unsafe fn fold_vec512(dst: __m512i, src: __m512i, mults: __m512i) -> __m512i {
 }
 
 #[inline]
-#[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+#[target_feature(enable = "avx512f,avx512vl,vpclmulqdq,pclmulqdq,sse4.1")]
 unsafe fn fold_vec128_avx512(dst: __m128i, src: __m128i, mults: __m128i) -> __m128i {
     _mm_ternarylogic_epi32(
         _mm_clmulepi64_si128(dst, mults, 0x00),
@@ -37,7 +37,7 @@ unsafe fn fold_vec256_avx512(dst: __m256i, src: __m256i, mults: __m256i) -> __m2
     )
 }
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,vpclmulqdq")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,vpclmulqdq,pclmulqdq,sse4.1")]
 unsafe fn fold_512_to_128(
     v0: __m512i,
     mut data: &[u8],
@@ -76,7 +76,7 @@ unsafe fn fold_512_to_128(
     (x0, data)
 }
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,vpclmulqdq")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,vpclmulqdq,pclmulqdq,sse4.1")]
 pub unsafe fn crc32_x86_vpclmulqdq_avx512_vl512(crc: u32, p: &[u8]) -> u32 {
     let mut len = p.len();
     let mut data = p;

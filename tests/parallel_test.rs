@@ -58,7 +58,7 @@ fn test_parallel_deflate_1mb() {
     let mut decompressor = Decompressor::new();
 
     let compressed = compressor.compress_deflate(&data).unwrap();
-    assert!(compressed.len() > 0);
+    assert!(!compressed.is_empty());
 
     let decompressed = decompressor.decompress_deflate(&compressed, size).unwrap();
 
@@ -78,7 +78,7 @@ fn test_parallel_deflate_boundary() {
     let mut decompressor = Decompressor::new();
 
     let compressed = compressor.compress_deflate(&data).unwrap();
-    assert!(compressed.len() > 0);
+    assert!(!compressed.is_empty());
 
     let decompressed = decompressor.decompress_deflate(&compressed, size).unwrap();
     assert_eq!(decompressed, data);
@@ -97,7 +97,7 @@ fn test_parallel_deflate_large() {
     let mut decompressor = Decompressor::new();
 
     let compressed = compressor.compress_deflate(&data).unwrap();
-    assert!(compressed.len() > 0);
+    assert!(!compressed.is_empty());
 
     let decompressed = decompressor.decompress_deflate(&compressed, size).unwrap();
     assert_eq!(decompressed, data);
@@ -115,7 +115,7 @@ fn test_parallel_zlib_large() {
     let mut decompressor = Decompressor::new();
 
     let compressed = compressor.compress_zlib(&data).unwrap();
-    assert!(compressed.len() > 0);
+    assert!(!compressed.is_empty());
 
     let decompressed = decompressor.decompress_zlib(&compressed, size).unwrap();
     assert_eq!(decompressed, data);
@@ -133,7 +133,7 @@ fn test_parallel_gzip_large() {
     let mut decompressor = Decompressor::new();
 
     let compressed = compressor.compress_gzip(&data).unwrap();
-    assert!(compressed.len() > 0);
+    assert!(!compressed.is_empty());
 
     let decompressed = decompressor.decompress_gzip(&compressed, size).unwrap();
     assert_eq!(decompressed, data);

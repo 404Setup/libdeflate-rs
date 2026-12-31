@@ -4,7 +4,9 @@ use core::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
-use super::{AVX_BLOCK_SIZE, VNNI_AVX512_BLOCK_SIZE, hsum_epi32_avx2, hsum_epi32_avx2_u64};
+use super::{
+    AVX_BLOCK_SIZE, VNNI_AVX512_BLOCK_SIZE, hsum_epi32_avx2, hsum_epi32_avx2_u64, hsum_epi64_sse2,
+};
 use crate::adler32::{reduce_mod_65521, reduce_mod_65521_u64};
 
 #[inline]
@@ -280,15 +282,13 @@ pub unsafe fn adler32_x86_avx512_vnni(adler: u32, p: &[u8]) -> u32 {
             _mm256_castsi256_si128(v_s1_256),
             _mm256_extracti128_si256(v_s1_256, 1),
         );
-        let s1_add = (_mm_cvtsi128_si64(s1_128) as u64)
-            + (_mm_cvtsi128_si64(_mm_unpackhi_epi64(s1_128, s1_128)) as u64);
+        let s1_add = hsum_epi64_sse2(s1_128);
 
         let sums_128 = _mm_add_epi64(
             _mm256_castsi256_si128(v_s1_sums_256),
             _mm256_extracti128_si256(v_s1_sums_256, 1),
         );
-        let s1_sums_u64 = (_mm_cvtsi128_si64(sums_128) as u64)
-            + (_mm_cvtsi128_si64(_mm_unpackhi_epi64(sums_128, sums_128)) as u64);
+        let s1_sums_u64 = hsum_epi64_sse2(sums_128);
 
         let s2_add = hsum_epi32_avx2_u64(v_s2_256) + (s1_sums_u64 << 6);
 

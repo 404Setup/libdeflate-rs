@@ -116,7 +116,9 @@ pub fn crc32(crc: u32, slice: &[u8]) -> u32 {
         target_feature = "avx512f",
         target_feature = "avx512bw",
         target_feature = "avx512vl",
-        target_feature = "vpclmulqdq"
+        target_feature = "vpclmulqdq",
+        target_feature = "pclmulqdq",
+        target_feature = "sse4.1"
     ))]
     {
         return unsafe { !x86::crc32_x86_vpclmulqdq_avx512_vl512(!crc, slice) };
@@ -128,7 +130,9 @@ pub fn crc32(crc: u32, slice: &[u8]) -> u32 {
             target_feature = "avx512f",
             target_feature = "avx512bw",
             target_feature = "avx512vl",
-            target_feature = "vpclmulqdq"
+            target_feature = "vpclmulqdq",
+            target_feature = "pclmulqdq",
+            target_feature = "sse4.1"
         )),
         target_feature = "avx2",
         target_feature = "vpclmulqdq",
@@ -146,7 +150,9 @@ pub fn crc32(crc: u32, slice: &[u8]) -> u32 {
             target_feature = "avx512f",
             target_feature = "avx512bw",
             target_feature = "avx512vl",
-            target_feature = "vpclmulqdq"
+            target_feature = "vpclmulqdq",
+            target_feature = "pclmulqdq",
+            target_feature = "sse4.1"
         )),
         not(all(
             target_arch = "x86_64",
@@ -186,6 +192,8 @@ pub fn crc32(crc: u32, slice: &[u8]) -> u32 {
                     && is_x86_feature_detected!("avx512bw")
                     && is_x86_feature_detected!("avx512vl")
                     && is_x86_feature_detected!("vpclmulqdq")
+                    && is_x86_feature_detected!("pclmulqdq")
+                    && is_x86_feature_detected!("sse4.1")
                 {
                     return x86::crc32_x86_vpclmulqdq_avx512_vl512;
                 }

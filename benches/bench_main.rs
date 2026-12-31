@@ -10,7 +10,7 @@ use std::mem::MaybeUninit;
 use std::path::Path;
 
 fn read_file(path: &str) -> Vec<u8> {
-    let mut file = File::open(path).expect(&format!("Failed to open file {}", path));
+    let mut file = File::open(path).unwrap_or_else(|e| panic!("Failed to open file {path}: {e}"));
     let mut data = Vec::new();
     file.read_to_end(&mut data).expect("Failed to read file");
     data
@@ -1109,7 +1109,7 @@ fn bench_decompress(c: &mut Criterion) {
                     b.iter(|| {
                         let res = decompressor
                             .deflate_decompress(&compressed_data[..compressed_size], &mut out_buf);
-                        if let Err(_) = res {
+                        if res.is_err() {
                             // Ignore errors for bench continuity
                         }
                         res.unwrap_or(0)

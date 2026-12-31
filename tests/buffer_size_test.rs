@@ -72,7 +72,7 @@ fn test_default_buffer_size() {
     );
 
     encoder.finish().unwrap();
-    assert!(writer_data.lock().unwrap().len() > 0);
+    assert!(!writer_data.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -127,6 +127,6 @@ fn test_small_vs_large_buffer() {
     // The exact byte-for-byte comparison of small_compressed and large_compressed might fail
     // if flushing changes blocks, but we can verify both yield valid, equivalent uncompressed data
     // and that the small buffer works correctly over multiple chunks.
-    assert!(small_compressed.len() > 0);
-    assert!(large_compressed.len() > 0);
+    assert!(!small_compressed.is_empty());
+    assert!(!large_compressed.is_empty());
 }

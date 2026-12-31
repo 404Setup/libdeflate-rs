@@ -36,7 +36,7 @@ fn compress_chunk_into(
     output.clear();
     if output.capacity() < bound {
         output
-            .try_reserve_exact(bound - output.capacity())
+            .try_reserve_exact(bound)
             .map_err(io::Error::other)?;
     }
 
@@ -106,7 +106,8 @@ impl<W: Write + Send> DeflateEncoder<W> {
 
         if self.output_buffers.len() < num_chunks {
             self.output_buffers
-                .reserve(num_chunks - self.output_buffers.len());
+                .try_reserve(num_chunks - self.output_buffers.len())
+                .map_err(io::Error::other)?;
             let bound = Compressor::deflate_compress_bound(chunk_size).saturating_add(5);
             while self.output_buffers.len() < num_chunks {
                 let mut buf = Vec::new();

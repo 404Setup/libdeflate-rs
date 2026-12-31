@@ -729,4 +729,106 @@ fn streaming_short_input_on_truncated_reserved_symbol() {
     );
 }
 
+#[test]
+fn decodes_max_depth_15bit_litlen_and_offset_subtables() {
+    // 15-bit litlen code with 11-bit literals, 15-bit subtable literal, match, and EOB.
+    let mut ll = vec![0u8; 285];
+    for (i, slot) in ll.iter_mut().enumerate().take(12) {
+        *slot = (i + 1) as u8;
+    }
+    ll[12] = 13;
+    ll[b'X' as usize] = 15;
+    ll[256] = 15;
+    ll[257] = 15;
+    ll[284] = 15;
+
+    // 15-bit offset code with subtable offsets at slots 0 (dist 1) and 15 (base 193 + 6 extra bits).
+    let mut off = vec![0u8; 16];
+    for (i, slot) in off.iter_mut().enumerate().skip(1).take(13) {
+        *slot = i as u8;
+    }
+    off[14] = 14;
+    off[0] = 15;
+    off[15] = 15;
+
+    let canon = |lens: &[u8]| -> Vec<(u32, u8)> {
+        let mut counts = [0u32; 16];
+        for &l in lens {
+            if l > 0 {
+                counts[l as usize] += 1;
+            }
+        }
+        let mut next = [0u32; 16];
+        let mut code = 0u32;
+        for bits in 1..=15 {
+            code = (code + counts[bits - 1]) << 1;
+            next[bits] = code;
+        }
+        lens.iter()
+            .map(|&l| {
+                if l == 0 {
+                    (0, 0)
+                } else {
+                    let c = next[l as usize];
+                    next[l as usize] += 1;
+                    (c, l)
+                }
+            })
+            .collect()
+    };
+    let ll_c = canon(&ll);
+    let off_c = canon(&off);
+
+    let stream = build_dynamic_stream(&ll, &off, |bw| {
+        for _ in 0..3 {
+            bw.write_huff(ll_c[10].0, ll_c[10].1 as u32);
+        }
+        bw.write_huff(ll_c[b'X' as usize].0, ll_c[b'X' as usize].1 as u32);
+        for _ in 0..3 {
+            bw.write_huff(ll_c[10].0, ll_c[10].1 as u32);
+        }
+        bw.write_huff(ll_c[284].0, ll_c[284].1 as u32);
+        bw.write(30, 5); // length = 257
+        bw.write_huff(off_c[0].0, off_c[0].1 as u32); // offset = 1
+        bw.write_huff(ll_c[10].0, ll_c[10].1 as u32);
+        bw.write_huff(ll_c[257].0, ll_c[257].1 as u32); // length = 3
+        bw.write_huff(off_c[15].0, off_c[15].1 as u32);
+        bw.write(7, 6); // offset = 200
+        bw.write_huff(ll_c[256].0, ll_c[256].1 as u32); // 15-bit EOB
+    });
+
+    let mut expected = vec![0u8; 512];
+    let expected_len = libdeflater::Decompressor::new()
+        .deflate_decompress(&stream, &mut expected)
+        .unwrap();
+    expected.truncate(expected_len);
+
+    for pad in [0usize, 15, 24, 32] {
+        let mut s = stream.clone();
+        s.resize(s.len() + pad, 0xFF);
+        for extra_out in [0usize, 16, 276] {
+            let mut out = vec![0u8; expected_len + extra_out];
+            let (res, consumed, produced) = Decompressor::new().decompress(&s, &mut out);
+            assert_eq!(res, DecompressResult::Success);
+            assert_eq!(consumed, stream.len());
+            assert_eq!(produced, expected_len);
+            assert_eq!(&out[..produced], &expected[..]);
+        }
+    }
+
+    for split in 0..=stream.len() {
+        let mut dec = Decompressor::new();
+        let mut out = vec![0u8; expected_len];
+        let mut out_idx = 0;
+        let (r1, c1, _) = dec.decompress_streaming(&stream[..split], &mut out, &mut out_idx);
+        assert_ne!(r1, DecompressResult::BadData, "split={split}");
+        if r1 != DecompressResult::Success {
+            let (r2, _, _) = dec.decompress_streaming(&stream[c1..], &mut out, &mut out_idx);
+            assert_eq!(r2, DecompressResult::Success, "split={split}");
+        }
+        assert_eq!(out_idx, expected_len);
+        assert_eq!(out, expected);
+    }
+}
+
 

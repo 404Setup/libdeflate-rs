@@ -7,5 +7,5 @@ fn test_deflate_encoder_functionality() {
     let mut encoder = DeflateEncoder::new(Vec::new(), 6);
     encoder.write_all(&data).unwrap();
     let compressed = encoder.finish().unwrap();
-    assert!(compressed.len() > 0);
+    assert!(!compressed.is_empty());
 }

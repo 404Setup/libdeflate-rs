@@ -38,10 +38,7 @@ impl Write for ErrorFlushWriter {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "flush error",
-        ))
+        Err(std::io::Error::other("flush error"))
     }
 }
 
@@ -303,6 +300,40 @@ fn test_decoder_sticky_error_after_bad_data() {
         assert_eq!(err1.kind(), std::io::ErrorKind::InvalidData, "pad={pad}");
         let err2 = decoder.read(&mut buf).unwrap_err();
         assert_eq!(err2.kind(), std::io::ErrorKind::InvalidData, "pad={pad}");
+    }
+}
+
+#[test]
+fn test_encoder_growing_flushes_and_parallel_transition() {
+    // Regression test for output buffer capacity reservation after clear():
+    // flushing a small chunk, then progressively larger chunks (crossing PARALLEL_THRESHOLD),
+    // must grow output_buffers to at least `bound` without panicking.
+    let sizes = [64usize, 200, 4096, 400_000, 128];
+    for level in [1, 6, 10] {
+        let mut expected = Vec::new();
+        let mut encoder = DeflateEncoder::new(Vec::new(), level);
+        for (idx, &sz) in sizes.iter().enumerate() {
+            let chunk: Vec<u8> = (0..sz)
+                .map(|i| ((i.wrapping_mul(31) ^ (idx * 97)) % 251) as u8)
+                .collect();
+            expected.extend_from_slice(&chunk);
+            encoder.write_all(&chunk).unwrap();
+            encoder.flush().unwrap();
+        }
+        let compressed = encoder.finish().unwrap();
+
+        let mut decoded = Vec::new();
+        DeflateDecoder::new(Cursor::new(&compressed))
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, expected, "DeflateDecoder mismatch level={level}");
+
+        let mut ref_out = vec![0u8; expected.len()];
+        let ref_len = libdeflater::Decompressor::new()
+            .deflate_decompress(&compressed, &mut ref_out)
+            .unwrap();
+        assert_eq!(ref_len, expected.len());
+        assert_eq!(ref_out, expected, "libdeflater mismatch level={level}");
     }
 }
 

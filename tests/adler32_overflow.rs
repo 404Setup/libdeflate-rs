@@ -1,6 +1,3 @@
-use libdeflate;
-use libdeflater;
-
 #[test]
 fn test_adler32_overflow_check() {
     let size = 100000;

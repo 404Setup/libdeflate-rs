@@ -23,12 +23,10 @@ fn test_oom_no_panic() {
     // On most test environments, this will likely fail (OOM).
     // On beefy machines, it might succeed.
     // Crucially, it MUST NOT panic.
-    let target_size = 8usize.saturating_mul(1024 * 1024 * 1024); // 8GB
-
-    // Skip test on 32-bit targets if 8GB cannot be addressed
-    if std::mem::size_of::<usize>() < 8 && target_size > usize::MAX {
+    // Skip test on 32-bit targets where 8GB cannot be represented in usize.
+    let Some(target_size) = 8usize.checked_mul(1024 * 1024 * 1024) else {
         return;
-    }
+    };
 
     let mut decompressor = Decompressor::new();
     let result = decompressor.decompress_deflate(&big_compressed, target_size);

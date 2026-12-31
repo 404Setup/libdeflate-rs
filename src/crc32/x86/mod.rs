@@ -232,6 +232,8 @@ mod tests {
                     && is_x86_feature_detected!("avx512bw")
                     && is_x86_feature_detected!("avx512vl")
                     && is_x86_feature_detected!("vpclmulqdq")
+                    && is_x86_feature_detected!("pclmulqdq")
+                    && is_x86_feature_detected!("sse4.1")
                 {
                     assert_eq!(
                         unsafe { crc32_x86_vpclmulqdq_avx512_vl512(0xFFFF_FFFF, s) },
