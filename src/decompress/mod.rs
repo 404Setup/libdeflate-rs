@@ -323,6 +323,9 @@ impl Decompressor {
                         }
                         self.state = DecompressorState::Start;
                     } else {
+                        if res == DecompressResult::InsufficientSpace {
+                            self.return_unused_bytes(&mut in_idx);
+                        }
                         return (res, in_idx, *out_idx - start_out_idx);
                     }
                 }
@@ -391,6 +394,7 @@ impl Decompressor {
                     } else {
                         self.state = DecompressorState::UncompressedBody { len: new_len };
                         if *out_idx == out_len {
+                            self.return_unused_bytes(&mut in_idx);
                             return (
                                 DecompressResult::InsufficientSpace,
                                 in_idx,
@@ -425,7 +429,7 @@ impl Decompressor {
         input: &[u8],
         output: &mut [std::mem::MaybeUninit<u8>],
     ) -> (DecompressResult, usize, usize) {
-        if input.len() < ZLIB_MIN_OVERHEAD {
+        if input.len() < ZLIB_MIN_HEADER_SIZE {
             return (DecompressResult::ShortInput, 0, 0);
         }
 
@@ -438,24 +442,33 @@ impl Decompressor {
             return (DecompressResult::BadData, 0, 0);
         }
 
+        if input.len() < ZLIB_MIN_OVERHEAD {
+            return (DecompressResult::ShortInput, 0, 0);
+        }
+
         let (res, in_consumed, out_produced) =
-            unsafe { self.decompress_uninit(&input[2..input.len() - ZLIB_FOOTER_SIZE], output) };
+            unsafe { self.decompress_uninit(&input[ZLIB_MIN_HEADER_SIZE..], output) };
 
         if res != DecompressResult::Success {
-            return (res, in_consumed + 2, out_produced);
+            return (res, in_consumed + ZLIB_MIN_HEADER_SIZE, out_produced);
+        }
+
+        let footer = ZLIB_MIN_HEADER_SIZE + in_consumed;
+        if input.len() - footer < ZLIB_FOOTER_SIZE {
+            return (DecompressResult::ShortInput, footer, out_produced);
         }
 
         let out_slice =
             unsafe { std::slice::from_raw_parts(output.as_ptr() as *const u8, out_produced) };
         let actual_adler = crate::adler32::adler32(1, out_slice);
         let expected_adler = u32::from_be_bytes([
-            input[2 + in_consumed],
-            input[2 + in_consumed + 1],
-            input[2 + in_consumed + 2],
-            input[2 + in_consumed + 3],
+            input[footer],
+            input[footer + 1],
+            input[footer + 2],
+            input[footer + 3],
         ]);
 
-        let total_consumed = in_consumed + 2 + ZLIB_FOOTER_SIZE;
+        let total_consumed = footer + ZLIB_FOOTER_SIZE;
         if actual_adler != expected_adler {
             return (DecompressResult::BadData, total_consumed, out_produced);
         }
@@ -483,7 +496,7 @@ impl Decompressor {
         input: &[u8],
         output: &mut [std::mem::MaybeUninit<u8>],
     ) -> (DecompressResult, usize, usize) {
-        if input.len() < GZIP_MIN_OVERHEAD {
+        if input.len() < GZIP_MIN_HEADER_SIZE {
             return (DecompressResult::ShortInput, 0, 0);
         }
 
@@ -538,18 +551,21 @@ impl Decompressor {
             return (DecompressResult::ShortInput, 0, 0);
         }
 
-        let (res, in_consumed, out_produced) = unsafe {
-            self.decompress_uninit(&input[in_idx..input.len() - GZIP_FOOTER_SIZE], output)
-        };
+        let (res, in_consumed, out_produced) =
+            unsafe { self.decompress_uninit(&input[in_idx..], output) };
 
         if res != DecompressResult::Success {
             return (res, in_idx + in_consumed, out_produced);
         }
 
+        let footer = in_idx + in_consumed;
+        if input.len() - footer < GZIP_FOOTER_SIZE {
+            return (DecompressResult::ShortInput, footer, out_produced);
+        }
+
         let out_slice =
             unsafe { std::slice::from_raw_parts(output.as_ptr() as *const u8, out_produced) };
         let actual_crc = crate::crc32::crc32(0, out_slice);
-        let footer = in_idx + in_consumed;
         let expected_crc = u32::from_le_bytes([
             input[footer],
             input[footer + 1],
@@ -684,5 +700,196 @@ mod tests {
         assert_eq!(res_done, DecompressResult::Success);
         assert_eq!(out_idx, 15);
         assert_eq!(&out[11..15], b"ABCD");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_all_decoder_backends_parity_fuzz() {
+        if !(is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("bmi2")
+            && is_x86_feature_detected!("ssse3")
+            && is_x86_feature_detected!("sse4.1"))
+        {
+            return;
+        }
+        use crate::compress::{CompressResult, Compressor, FlushMode};
+        use std::mem::MaybeUninit;
+
+        let mut rng = 0x5EED_CAFE_1234_5678u64;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        // 1. Valid compressed streams across levels 0..=12 and boundary lengths + trailing garbage
+        for level in [0usize, 1, 4, 6, 9, 10, 12] {
+            let mut comp = Compressor::new(level);
+            for &len in &[0usize, 1, 2, 3, 15, 16, 257, 258, 260, 261, 275, 276, 1024, 8192] {
+                let mut data = vec![0u8; len];
+                let mode = (next_u64() % 4) as usize;
+                for (i, b) in data.iter_mut().enumerate() {
+                    *b = match mode {
+                        0 => (next_u64() & 0xFF) as u8,
+                        1 => b'A' + (i % 7) as u8,
+                        2 => if i % 19 == 0 { (next_u64() & 0xFF) as u8 } else { 0x42 },
+                        _ => ((i / 13) % 23) as u8,
+                    };
+                }
+                let bound = Compressor::deflate_compress_bound(len);
+                let mut cbuf = vec![MaybeUninit::uninit(); bound];
+                let (cres, csz, _) = comp.compress(&data, &mut cbuf, FlushMode::Finish);
+                assert_eq!(cres, CompressResult::Success);
+                let mut stream =
+                    unsafe { std::slice::from_raw_parts(cbuf.as_ptr() as *const u8, csz).to_vec() };
+                let exact = stream.len();
+                stream.extend_from_slice(&[0xA5; 32]);
+
+                for &out_cap in &[len, len.saturating_sub(1), len + 300] {
+                    let mut o_avx2 = vec![0xCCu8; out_cap];
+                    let mut o_fast = vec![0xCCu8; out_cap];
+                    let mut o_str = vec![0xCCu8; out_cap];
+                    let r_avx2 = unsafe {
+                        x86::decompress_bmi2_avx2_ptr(
+                            &mut Decompressor::new(),
+                            &stream,
+                            o_avx2.as_mut_ptr(),
+                            out_cap,
+                        )
+                    };
+                    let r_fast = unsafe {
+                        fast::decompress_fast_ptr(
+                            &mut Decompressor::new(),
+                            &stream,
+                            o_fast.as_mut_ptr(),
+                            out_cap,
+                        )
+                    };
+                    let mut out_idx = 0;
+                    let r_str = Decompressor::new().decompress_streaming(&stream, &mut o_str, &mut out_idx);
+
+                    assert_eq!(r_avx2.0, r_fast.0, "avx2 vs fast res level={level} len={len} cap={out_cap}");
+                    assert_eq!(r_avx2.0, r_str.0, "avx2 vs stream res level={level} len={len} cap={out_cap}");
+                    if out_cap >= len {
+                        assert_eq!(r_avx2, (DecompressResult::Success, exact, len));
+                        assert_eq!(r_fast, (DecompressResult::Success, exact, len));
+                        assert_eq!(r_str, (DecompressResult::Success, exact, len));
+                        assert_eq!(&o_avx2[..len], &data[..]);
+                        assert_eq!(&o_fast[..len], &data[..]);
+                        assert_eq!(&o_str[..len], &data[..]);
+                    }
+                    #[cfg(not(all(
+                        target_feature = "avx2",
+                        target_feature = "bmi2",
+                        target_feature = "ssse3",
+                        target_feature = "sse4.1"
+                    )))]
+                    {
+                        let mut o_bmi2 = vec![0xCCu8; out_cap];
+                        let r_bmi2 = unsafe {
+                            x86::decompress_bmi2_ptr(
+                                &mut Decompressor::new(),
+                                &stream,
+                                o_bmi2.as_mut_ptr(),
+                                out_cap,
+                            )
+                        };
+                        assert_eq!(r_avx2.0, r_bmi2.0);
+                        if out_cap >= len {
+                            assert_eq!(r_bmi2, (DecompressResult::Success, exact, len));
+                            assert_eq!(&o_bmi2[..len], &data[..]);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Random / mutated bitstreams across one-shot backends
+        let base_comp = {
+            let mut comp = Compressor::new(6);
+            let sample = b"the quick brown fox jumps over the lazy dog! ".repeat(40);
+            let bound = Compressor::deflate_compress_bound(sample.len());
+            let mut cbuf = vec![MaybeUninit::uninit(); bound];
+            let (cres, csz, _) = comp.compress(&sample, &mut cbuf, FlushMode::Finish);
+            assert_eq!(cres, CompressResult::Success);
+            unsafe { std::slice::from_raw_parts(cbuf.as_ptr() as *const u8, csz).to_vec() }
+        };
+
+        for iter in 0..10_000usize {
+            let mut inp = if iter % 2 == 0 {
+                let mut v = base_comp.clone();
+                let flips = 1 + (next_u64() % 4) as usize;
+                for _ in 0..flips {
+                    let idx = (next_u64() as usize) % v.len();
+                    v[idx] ^= 1u8 << ((next_u64() & 7) as u32);
+                }
+                if next_u64() % 3 == 0 {
+                    let new_len = (next_u64() as usize) % (v.len() + 1);
+                    v.truncate(new_len);
+                }
+                v
+            } else {
+                let n = (next_u64() % 96) as usize;
+                (0..n).map(|_| (next_u64() & 0xFF) as u8).collect()
+            };
+            if iter % 5 == 0 {
+                inp.extend_from_slice(&[0x55; 32]);
+            }
+            let out_cap = match iter % 6 {
+                0 => 0,
+                1 => 260,
+                2 => 261,
+                3 => 275,
+                4 => 276,
+                _ => 2048,
+            };
+            let mut o_avx2 = vec![0xAAu8; out_cap];
+            let mut o_fast = vec![0xAAu8; out_cap];
+
+            let r_avx2 = unsafe {
+                x86::decompress_bmi2_avx2_ptr(
+                    &mut Decompressor::new(),
+                    &inp,
+                    o_avx2.as_mut_ptr(),
+                    out_cap,
+                )
+            };
+            let r_fast = unsafe {
+                fast::decompress_fast_ptr(
+                    &mut Decompressor::new(),
+                    &inp,
+                    o_fast.as_mut_ptr(),
+                    out_cap,
+                )
+            };
+            assert_eq!(r_avx2.0, r_fast.0, "iter={iter} avx2={r_avx2:?} fast={r_fast:?}");
+            if r_avx2.0 == DecompressResult::Success {
+                assert_eq!(r_avx2, r_fast, "iter={iter}");
+                assert_eq!(&o_avx2[..r_avx2.2], &o_fast[..r_fast.2], "iter={iter}");
+            }
+            #[cfg(not(all(
+                target_feature = "avx2",
+                target_feature = "bmi2",
+                target_feature = "ssse3",
+                target_feature = "sse4.1"
+            )))]
+            {
+                let mut o_bmi2 = vec![0xAAu8; out_cap];
+                let r_bmi2 = unsafe {
+                    x86::decompress_bmi2_ptr(
+                        &mut Decompressor::new(),
+                        &inp,
+                        o_bmi2.as_mut_ptr(),
+                        out_cap,
+                    )
+                };
+                assert_eq!(r_avx2.0, r_bmi2.0, "iter={iter} avx2={r_avx2:?} bmi2={r_bmi2:?}");
+                if r_avx2.0 == DecompressResult::Success {
+                    assert_eq!(r_avx2, r_bmi2, "iter={iter}");
+                    assert_eq!(&o_avx2[..r_avx2.2], &o_bmi2[..r_bmi2.2], "iter={iter}");
+                }
+            }
+        }
     }
 }

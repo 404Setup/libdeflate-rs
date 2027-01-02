@@ -355,4 +355,54 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_match_len_kernels_exhaustive_0_to_258() {
+        let mut a = vec![0u8; 270];
+        let mut b = vec![0u8; 270];
+        for i in 0..270 {
+            a[i] = (i.wrapping_mul(37) ^ 0x5A) as u8;
+            b[i] = a[i];
+        }
+        for max_len in 0usize..=258 {
+            // All-equal case
+            assert_eq!(unsafe { match_len::match_len_sw(a.as_ptr(), b.as_ptr(), max_len) }, max_len);
+            #[cfg(target_arch = "x86_64")]
+            {
+                if is_x86_feature_detected!("sse2") {
+                    assert_eq!(unsafe { match_len::match_len_sse2(a.as_ptr(), b.as_ptr(), max_len) }, max_len);
+                }
+                if is_x86_feature_detected!("avx2") {
+                    assert_eq!(unsafe { match_len::match_len_avx2(a.as_ptr(), b.as_ptr(), max_len) }, max_len);
+                }
+                if is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx2") {
+                    assert_eq!(unsafe { match_len::match_len_avx512(a.as_ptr(), b.as_ptr(), max_len) }, max_len);
+                }
+                if is_x86_feature_detected!("avx512vl") && is_x86_feature_detected!("avx512bw") {
+                    assert_eq!(unsafe { match_len::match_len_avx10(a.as_ptr(), b.as_ptr(), max_len) }, max_len);
+                }
+            }
+            // Every mismatch position 0..max_len
+            for mismatch in 0..max_len {
+                b[mismatch] ^= 0xFF;
+                assert_eq!(unsafe { match_len::match_len_sw(a.as_ptr(), b.as_ptr(), max_len) }, mismatch);
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if is_x86_feature_detected!("sse2") {
+                        assert_eq!(unsafe { match_len::match_len_sse2(a.as_ptr(), b.as_ptr(), max_len) }, mismatch);
+                    }
+                    if is_x86_feature_detected!("avx2") {
+                        assert_eq!(unsafe { match_len::match_len_avx2(a.as_ptr(), b.as_ptr(), max_len) }, mismatch);
+                    }
+                    if is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx2") {
+                        assert_eq!(unsafe { match_len::match_len_avx512(a.as_ptr(), b.as_ptr(), max_len) }, mismatch);
+                    }
+                    if is_x86_feature_detected!("avx512vl") && is_x86_feature_detected!("avx512bw") {
+                        assert_eq!(unsafe { match_len::match_len_avx10(a.as_ptr(), b.as_ptr(), max_len) }, mismatch);
+                    }
+                }
+                b[mismatch] = a[mismatch];
+            }
+        }
+    }
 }

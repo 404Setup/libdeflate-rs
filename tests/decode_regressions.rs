@@ -984,3 +984,136 @@ fn truncated_stored_block_returns_bad_data_even_with_small_output() {
         DecompressResult::BadData
     );
 }
+
+#[test]
+fn streaming_insufficient_space_does_not_overconsume_trailing_bytes() {
+    let payloads: Vec<Vec<u8>> = vec![
+        vec![b'A'],
+        b"hello world".to_vec(),
+        b"hello world hello world hello world".to_vec(),
+        (0..256u32).map(|i| (i % 97) as u8).collect(),
+        vec![b'Z'; 1024],
+    ];
+    let trailing = [0xDE, 0xAD, 0xBE, 0xEF, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+
+    for level in [0, 1, 6, 10] {
+        let mut comp = libdeflate::Compressor::new(level).unwrap();
+        for payload in &payloads {
+            let compressed = comp.compress_deflate(payload).unwrap();
+            let exact_len = compressed.len();
+            let mut padded = compressed.clone();
+            padded.extend_from_slice(&trailing);
+
+            for first_out in [0usize, 1, 2, 5, payload.len() - 1] {
+                let first_out = first_out.min(payload.len() - 1);
+                let mut dec = Decompressor::new();
+                let mut out = vec![0u8; payload.len()];
+                let mut out_idx = 0;
+
+                let (r1, c1, _) =
+                    dec.decompress_streaming(&padded, &mut out[..first_out], &mut out_idx);
+                assert_eq!(
+                    r1,
+                    DecompressResult::InsufficientSpace,
+                    "level={level} payload_len={} first_out={first_out}",
+                    payload.len()
+                );
+                assert!(
+                    c1 <= exact_len,
+                    "over-consumed trailing bytes on InsufficientSpace: level={level} payload_len={} first_out={first_out} c1={c1} exact={exact_len}",
+                    payload.len()
+                );
+                assert!(dec.bitsleft < 8);
+                assert_eq!(dec.bitbuf >> dec.bitsleft, 0);
+
+                let (r2, c2, _) =
+                    dec.decompress_streaming(&padded[c1..], &mut out, &mut out_idx);
+                assert_eq!(
+                    r2,
+                    DecompressResult::Success,
+                    "level={level} payload_len={} first_out={first_out}",
+                    payload.len()
+                );
+                assert_eq!(
+                    c1 + c2,
+                    exact_len,
+                    "level={level} payload_len={} first_out={first_out}",
+                    payload.len()
+                );
+                assert_eq!(out_idx, payload.len());
+                assert_eq!(&out[..out_idx], payload.as_slice());
+                assert_eq!(&padded[c1 + c2..], &trailing);
+            }
+        }
+    }
+}
+
+#[test]
+fn zlib_and_gzip_truncated_footers_and_short_invalid_headers() {
+    // Short invalid headers must report BadData rather than ShortInput.
+    assert_eq!(
+        Decompressor::new()
+            .decompress_zlib(&[0x00, 0x00, 0x00], &mut [0u8; 16])
+            .0,
+        DecompressResult::BadData
+    );
+    assert_eq!(
+        Decompressor::new()
+            .decompress_gzip(&[0x00; 10], &mut [0u8; 16])
+            .0,
+        DecompressResult::BadData
+    );
+
+    // Valid zlib/gzip streams missing any 1..=footer_len bytes of the footer must report ShortInput.
+    let payloads: [&[u8]; 3] = [b"", b"A", b"hello world hello world"];
+    for level in [0, 1, 6] {
+        let mut comp = libdeflate::Compressor::new(level).unwrap();
+        for payload in payloads {
+            let z = comp.compress_zlib(payload).unwrap();
+            for cut in 1..=4 {
+                let mut out = vec![0u8; payload.len() + 64];
+                let (res, _, _) = Decompressor::new().decompress_zlib(&z[..z.len() - cut], &mut out);
+                assert_eq!(
+                    res,
+                    DecompressResult::ShortInput,
+                    "zlib cut={cut} level={level} payload_len={}",
+                    payload.len()
+                );
+            }
+            if !payload.is_empty() {
+                let mut small = vec![0u8; payload.len() - 1];
+                let (res, _, _) =
+                    Decompressor::new().decompress_zlib(&z[..z.len() - 1], &mut small);
+                assert_eq!(
+                    res,
+                    DecompressResult::InsufficientSpace,
+                    "zlib small out level={level} payload_len={}",
+                    payload.len()
+                );
+            }
+
+            let g = comp.compress_gzip(payload).unwrap();
+            for cut in 1..=8 {
+                let mut out = vec![0u8; payload.len() + 64];
+                let (res, _, _) = Decompressor::new().decompress_gzip(&g[..g.len() - cut], &mut out);
+                assert_eq!(
+                    res,
+                    DecompressResult::ShortInput,
+                    "gzip cut={cut} level={level} payload_len={}",
+                    payload.len()
+                );
+            }
+            if !payload.is_empty() {
+                let mut small = vec![0u8; payload.len() - 1];
+                let (res, _, _) =
+                    Decompressor::new().decompress_gzip(&g[..g.len() - 1], &mut small);
+                assert_eq!(
+                    res,
+                    DecompressResult::InsufficientSpace,
+                    "gzip small out level={level} payload_len={}",
+                    payload.len()
+                );
+            }
+        }
+    }
+}
