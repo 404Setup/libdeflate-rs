@@ -312,6 +312,12 @@ mod tests {
                         len
                     );
                 }
+                if is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx2") {
+                    assert_eq!(
+                        unsafe { match_len::match_len_avx512(a.as_ptr(), b.as_ptr(), len) },
+                        len
+                    );
+                }
                 if is_x86_feature_detected!("avx512vl") && is_x86_feature_detected!("avx512bw") {
                     assert_eq!(
                         unsafe { match_len::match_len_avx10(a.as_ptr(), b.as_ptr(), len) },
@@ -330,6 +336,12 @@ mod tests {
                 if is_x86_feature_detected!("avx2") {
                     assert_eq!(
                         unsafe { match_len::match_len_avx2(a.as_ptr(), b.as_ptr(), 200) },
+                        mismatch
+                    );
+                }
+                if is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx2") {
+                    assert_eq!(
+                        unsafe { match_len::match_len_avx512(a.as_ptr(), b.as_ptr(), 200) },
                         mismatch
                     );
                 }

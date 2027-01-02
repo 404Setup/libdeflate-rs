@@ -1,4 +1,3 @@
-#![cfg_attr(target_arch = "aarch64", feature(stdarch_neon_dotprod))]
 #![allow(unsafe_op_in_unsafe_fn)]
 pub mod adler32;
 pub mod api;

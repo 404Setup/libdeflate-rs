@@ -223,7 +223,37 @@ impl Decompressor {
         unsafe { self.decompress_streaming_ptr(input, output.as_mut_ptr(), output.len(), out_idx) }
     }
 
+    #[inline(always)]
+    fn mask_bitbuf(&mut self) {
+        if self.bitsleft == 0 {
+            self.bitbuf = 0;
+        } else if self.bitsleft < 64 {
+            self.bitbuf &= (1u64 << self.bitsleft) - 1;
+        }
+    }
+
+    #[inline(always)]
+    fn return_unused_bytes(&mut self, in_idx: &mut usize) {
+        let give_back = ((self.bitsleft / 8) as usize).min(*in_idx);
+        *in_idx -= give_back;
+        self.bitsleft -= (give_back * 8) as u32;
+        self.mask_bitbuf();
+    }
+
     unsafe fn decompress_streaming_ptr(
+        &mut self,
+        input: &[u8],
+        out_ptr: *mut u8,
+        out_len: usize,
+        out_idx: &mut usize,
+    ) -> (DecompressResult, usize, usize) {
+        let res = unsafe { self.decompress_streaming_ptr_inner(input, out_ptr, out_len, out_idx) };
+        // Clear any uncounted bits loaded past `in_idx` by word refills before returning to the caller.
+        self.mask_bitbuf();
+        res
+    }
+
+    unsafe fn decompress_streaming_ptr_inner(
         &mut self,
         input: &[u8],
         out_ptr: *mut u8,
@@ -288,6 +318,7 @@ impl Decompressor {
                     if res == DecompressResult::Success {
                         if self.is_final_block {
                             self.state = DecompressorState::Done;
+                            self.return_unused_bytes(&mut in_idx);
                             return (DecompressResult::Success, in_idx, *out_idx - start_out_idx);
                         }
                         self.state = DecompressorState::Start;
@@ -299,11 +330,7 @@ impl Decompressor {
                     let skip = self.bitsleft & 7;
                     self.bitbuf >>= skip;
                     self.bitsleft -= skip;
-                    if self.bitsleft == 0 {
-                        self.bitbuf = 0;
-                    } else if self.bitsleft < 64 {
-                        self.bitbuf &= (1u64 << self.bitsleft) - 1;
-                    }
+                    self.mask_bitbuf();
                     // Buffered bytes may come from an earlier streaming call.
                     while self.bitsleft < 32 && in_idx < input.len() {
                         self.bitbuf |= (input[in_idx] as u64) << self.bitsleft;
@@ -335,43 +362,42 @@ impl Decompressor {
                         *out_idx += 1;
                         remaining -= 1;
                     }
-                    if self.bitsleft == 0 {
-                        // The word refill may leave uncounted bits above the valid bytes.
-                        self.bitbuf = 0;
-                    } else if self.bitsleft < 64 {
-                        self.bitbuf &= (1u64 << self.bitsleft) - 1;
-                    }
+                    // The word refill may leave uncounted bits above the valid bytes.
+                    self.mask_bitbuf();
                     let available_in = input.len() - in_idx;
                     let available_out = out_len - *out_idx;
                     let copy_len = min(remaining, min(available_in, available_out));
 
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            input.as_ptr().add(in_idx),
-                            out_ptr.add(*out_idx),
-                            copy_len,
-                        );
+                    if copy_len > 0 {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                input.as_ptr().add(in_idx),
+                                out_ptr.add(*out_idx),
+                                copy_len,
+                            );
+                        }
+                        in_idx += copy_len;
+                        *out_idx += copy_len;
                     }
-                    in_idx += copy_len;
-                    *out_idx += copy_len;
                     let new_len = remaining - copy_len;
 
                     if new_len == 0 {
                         if self.is_final_block {
                             self.state = DecompressorState::Done;
+                            self.return_unused_bytes(&mut in_idx);
                             return (DecompressResult::Success, in_idx, *out_idx - start_out_idx);
                         }
                         self.state = DecompressorState::Start;
                     } else {
                         self.state = DecompressorState::UncompressedBody { len: new_len };
-                        if available_out == 0 {
+                        if *out_idx == out_len {
                             return (
                                 DecompressResult::InsufficientSpace,
                                 in_idx,
                                 *out_idx - start_out_idx,
                             );
                         }
-                        if available_in == 0 {
+                        if in_idx == input.len() {
                             return (
                                 DecompressResult::ShortInput,
                                 in_idx,

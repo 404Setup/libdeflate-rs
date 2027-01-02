@@ -831,4 +831,156 @@ fn decodes_max_depth_15bit_litlen_and_offset_subtables() {
     }
 }
 
+#[test]
+fn rejects_incomplete_precode_and_unassigned_single_symbol_codewords() {
+    // 1. Incomplete single-symbol precode tree (precode sym 18 has length 1, all others 0).
+    let mut bw = BitWriter::new();
+    bw.write(5, 3); // final dynamic block
+    bw.write(0, 5); // 257 litlen
+    bw.write(0, 5); // 1 offset
+    bw.write(0, 4); // 4 precode lengths (syms 16, 17, 18, 0)
+    bw.write(0, 3); // sym 16 = 0
+    bw.write(0, 3); // sym 17 = 0
+    bw.write(1, 3); // sym 18 = 1 (incomplete precode tree)
+    bw.write(0, 3); // sym 0 = 0
+    bw.write(0, 256);
+    let incomplete_precode = bw.finish();
+    assert!(
+        libdeflater::Decompressor::new()
+            .deflate_decompress(&incomplete_precode, &mut [0u8; 64])
+            .is_err()
+    );
+    assert_eq!(
+        Decompressor::new()
+            .decompress(&incomplete_precode, &mut [0u8; 64])
+            .0,
+        DecompressResult::BadData
+    );
+    assert_eq!(
+        Decompressor::new()
+            .decompress_streaming(&incomplete_precode, &mut [0u8; 64], &mut 0)
+            .0,
+        DecompressResult::BadData
+    );
 
+    // 2. Single-symbol litlen tree (only EOB = length 1): codeword 1 is unassigned and must fail.
+    let mut litlen_eob_only = vec![0u8; 257];
+    litlen_eob_only[256] = 1;
+    for pad_bits in [0u32, 256] {
+        let bad_litlen_cw1 = build_dynamic_stream(&litlen_eob_only, &[0u8], |bw| {
+            bw.write_huff(1, 1); // unassigned codeword 1 (valid EOB is 0)
+            bw.write(0, pad_bits);
+        });
+        assert_eq!(
+            Decompressor::new()
+                .decompress(&bad_litlen_cw1, &mut [0u8; 512])
+                .0,
+            DecompressResult::BadData,
+            "one-shot single-sym litlen cw1 pad={pad_bits}"
+        );
+        assert_eq!(
+            Decompressor::new()
+                .decompress_streaming(&bad_litlen_cw1, &mut [0u8; 512], &mut 0)
+                .0,
+            DecompressResult::BadData,
+            "streaming single-sym litlen cw1 pad={pad_bits}"
+        );
+    }
+
+    // 3. Single-symbol offset tree (sym 0 = length 1): codeword 1 is unassigned and must fail.
+    let mut litlen_match = vec![0u8; 258];
+    litlen_match[b'A' as usize] = 1;
+    litlen_match[256] = 2;
+    litlen_match[257] = 2;
+    for pad_bits in [0u32, 256] {
+        let bad_off_cw1 = build_dynamic_stream(&litlen_match, &[1u8], |bw| {
+            bw.write_huff(0, 1); // literal 'A'
+            bw.write_huff(0b11, 2); // length 3 (sym 257)
+            bw.write_huff(1, 1); // unassigned offset codeword 1 (valid sym 0 is 0)
+            bw.write_huff(0b10, 2); // EOB
+            bw.write(0, pad_bits);
+        });
+        assert_eq!(
+            Decompressor::new()
+                .decompress(&bad_off_cw1, &mut [0u8; 512])
+                .0,
+            DecompressResult::BadData,
+            "one-shot single-sym offset cw1 pad={pad_bits}"
+        );
+        assert_eq!(
+            Decompressor::new()
+                .decompress_streaming(&bad_off_cw1, &mut [0u8; 512], &mut 0)
+                .0,
+            DecompressResult::BadData,
+            "streaming single-sym offset cw1 pad={pad_bits}"
+        );
+    }
+}
+
+#[test]
+fn streaming_reports_exact_consumed_before_trailing_bytes_and_masks_bitbuf() {
+    let data: Vec<u8> = (0..256).map(|i| (i % 97) as u8).collect();
+    for level in [0, 1, 6] {
+        let mut comp = libdeflate::Compressor::new(level).unwrap();
+        for payload in [&[][..], &data[..]] {
+            let mut stream = comp.compress_deflate(payload).unwrap();
+            let exact_len = stream.len();
+            stream.extend_from_slice(&[0xFF; 32]);
+
+            let mut dec = Decompressor::new();
+            let mut out = vec![0u8; payload.len()];
+            let mut out_idx = 0;
+            let (res, consumed, produced) =
+                dec.decompress_streaming(&stream, &mut out, &mut out_idx);
+            assert_eq!(res, DecompressResult::Success, "level={level}");
+            assert_eq!(
+                consumed,
+                exact_len,
+                "level={level} payload_len={}",
+                payload.len()
+            );
+            assert_eq!(produced, payload.len());
+            assert_eq!(out, payload);
+            assert_eq!(dec.bitbuf >> dec.bitsleft, 0);
+        }
+    }
+
+    // Verify stale uncounted high bits from an unconsumed trailing byte do not leak across calls.
+    let compressed = libdeflate::Compressor::new(6)
+        .unwrap()
+        .compress_deflate(b"hello world hello world hello world")
+        .unwrap();
+    let mut padded = compressed.clone();
+    padded.extend_from_slice(&[0xFF; 16]);
+    let mut dec = Decompressor::new();
+    let mut out = vec![0u8; 64];
+    let mut out_idx = 0;
+    let (res, consumed, _) = dec.decompress_streaming(&padded, &mut out[..5], &mut out_idx);
+    assert_eq!(res, DecompressResult::InsufficientSpace);
+    assert!(dec.bitsleft < 64);
+    assert_eq!(
+        if dec.bitsleft == 0 {
+            dec.bitbuf
+        } else {
+            dec.bitbuf >> dec.bitsleft
+        },
+        0,
+        "stale uncounted bits leaked into bitbuf"
+    );
+    let (res2, consumed2, _) =
+        dec.decompress_streaming(&compressed[consumed..], &mut out, &mut out_idx);
+    assert_eq!(res2, DecompressResult::Success);
+    assert_eq!(consumed + consumed2, compressed.len());
+    assert_eq!(&out[..out_idx], b"hello world hello world hello world");
+}
+
+#[test]
+fn truncated_stored_block_returns_bad_data_even_with_small_output() {
+    // Final stored block claiming 1000 bytes, with only 2 payload bytes present.
+    let truncated = [0x01, 0xE8, 0x03, 0x17, 0xFC, b'a', b'b'];
+    let mut small_out = [0u8; 4];
+    assert_eq!(
+        Decompressor::new().decompress(&truncated, &mut small_out).0,
+        DecompressResult::BadData
+    );
+}

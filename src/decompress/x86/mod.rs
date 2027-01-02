@@ -439,11 +439,11 @@ macro_rules! define_decompress_bmi2_fn {
                         if len != (!nlen & 0xFFFF) {
                             return (DecompressResult::BadData, 0, 0);
                         }
-                        if len > out_len - out_idx {
-                            return (DecompressResult::InsufficientSpace, 0, 0);
-                        }
                         if len > in_len - in_idx {
                             return (DecompressResult::BadData, 0, 0);
+                        }
+                        if len > out_len - out_idx {
+                            return (DecompressResult::InsufficientSpace, 0, 0);
                         }
                         unsafe {
                             std::ptr::copy_nonoverlapping(

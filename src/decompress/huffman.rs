@@ -19,6 +19,7 @@ struct DecodeTableConfig<'a> {
     table_bits: usize,
     max_codeword_len: usize,
     allow_empty: bool,
+    allow_single_sym: bool,
 }
 
 impl Decompressor {
@@ -28,6 +29,7 @@ impl Decompressor {
             table_bits: PRECODE_TABLEBITS,
             max_codeword_len: DEFLATE_MAX_PRE_CODEWORD_LEN,
             allow_empty: false,
+            allow_single_sym: false,
         };
         build_decode_table(
             &mut self.precode_decode_table,
@@ -44,6 +46,7 @@ impl Decompressor {
             table_bits: LITLEN_TABLEBITS,
             max_codeword_len: DEFLATE_MAX_LITLEN_CODEWORD_LEN,
             allow_empty: false,
+            allow_single_sym: true,
         };
         build_decode_table(
             &mut self.litlen_decode_table,
@@ -64,6 +67,7 @@ impl Decompressor {
             table_bits: OFFSET_TABLEBITS,
             max_codeword_len: DEFLATE_MAX_OFFSET_CODEWORD_LEN,
             allow_empty: true,
+            allow_single_sym: true,
         };
         build_decode_table(
             &mut self.offset_decode_table,
@@ -276,12 +280,18 @@ fn build_decode_table(
             decode_table[..(1 << table_bits)].fill(HUFFDEC_EXCEPTIONAL);
             return true;
         }
-        if codespace_used != (1 << (actual_max_len - 1)) || len_counts[1] != 1 {
+        if !cfg.allow_single_sym
+            || codespace_used != (1 << (actual_max_len - 1))
+            || len_counts[1] != 1
+        {
             return false;
         }
         let sym = sorted_syms[offsets[0] as usize] as usize;
         let entry = make_decode_table_entry(cfg.decode_results, sym, 1);
-        decode_table[..(1 << table_bits)].fill(entry);
+        let invalid = HUFFDEC_EXCEPTIONAL | (1 << 8) | 1;
+        for (i, slot) in decode_table[..(1 << table_bits)].iter_mut().enumerate() {
+            *slot = if (i & 1) == 0 { entry } else { invalid };
+        }
         return true;
     }
     let mut sym_ptr = offsets[0] as usize;
