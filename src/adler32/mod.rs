@@ -139,7 +139,8 @@ pub fn adler32(adler: u32, slice: &[u8]) -> u32 {
         target_feature = "avx512vl",
         target_feature = "avx512vnni",
         target_feature = "avx512bw",
-        target_feature = "avx512f"
+        target_feature = "avx512f",
+        target_feature = "avx2"
     ))]
     {
         return unsafe { x86::adler32_x86_avx512_vnni(adler, slice) };
@@ -151,10 +152,12 @@ pub fn adler32(adler: u32, slice: &[u8]) -> u32 {
             target_feature = "avx512vl",
             target_feature = "avx512vnni",
             target_feature = "avx512bw",
-            target_feature = "avx512f"
+            target_feature = "avx512f",
+            target_feature = "avx2"
         )),
         target_feature = "avx512bw",
-        target_feature = "avx512f"
+        target_feature = "avx512f",
+        target_feature = "avx2"
     ))]
     {
         return unsafe { x86::adler32_x86_avx512_bw(adler, slice) };
@@ -162,7 +165,11 @@ pub fn adler32(adler: u32, slice: &[u8]) -> u32 {
 
     #[cfg(all(
         any(target_arch = "x86", target_arch = "x86_64"),
-        not(all(target_feature = "avx512bw", target_feature = "avx512f")),
+        not(all(
+            target_feature = "avx512bw",
+            target_feature = "avx512f",
+            target_feature = "avx2"
+        )),
         target_feature = "avx2",
         target_feature = "avxvnni"
     ))]
@@ -172,7 +179,11 @@ pub fn adler32(adler: u32, slice: &[u8]) -> u32 {
 
     #[cfg(all(
         any(target_arch = "x86", target_arch = "x86_64"),
-        not(all(target_feature = "avx512bw", target_feature = "avx512f")),
+        not(all(
+            target_feature = "avx512bw",
+            target_feature = "avx512f",
+            target_feature = "avx2"
+        )),
         not(all(target_feature = "avx2", target_feature = "avxvnni")),
         target_feature = "avx2"
     ))]
@@ -193,10 +204,7 @@ pub fn adler32(adler: u32, slice: &[u8]) -> u32 {
     #[cfg(not(any(
         all(
             any(target_arch = "x86", target_arch = "x86_64"),
-            any(
-                target_feature = "avx2",
-                all(target_feature = "avx512bw", target_feature = "avx512f")
-            )
+            target_feature = "avx2"
         ),
         all(target_arch = "aarch64", target_feature = "dotprod"),
         all(target_arch = "wasm32", target_feature = "simd128")
@@ -211,10 +219,14 @@ pub fn adler32(adler: u32, slice: &[u8]) -> u32 {
                     && is_x86_feature_detected!("avx512vnni")
                     && is_x86_feature_detected!("avx512bw")
                     && is_x86_feature_detected!("avx512f")
+                    && is_x86_feature_detected!("avx2")
                 {
                     return x86::adler32_x86_avx512_vnni;
                 }
-                if is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512f") {
+                if is_x86_feature_detected!("avx512bw")
+                    && is_x86_feature_detected!("avx512f")
+                    && is_x86_feature_detected!("avx2")
+                {
                     return x86::adler32_x86_avx512_bw;
                 }
                 if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("avxvnni") {

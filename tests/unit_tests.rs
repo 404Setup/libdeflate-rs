@@ -235,8 +235,8 @@ fn test_compress_gzip_into_insufficient_space() {
     let data = b"Hello world! This is a test string for gzip compression.";
 
     let mut output = vec![0u8; 10];
-    let result = compressor.compress_gzip_into(data, &mut output);
-    assert!(result.is_err());
+    let err = compressor.compress_gzip_into(data, &mut output).unwrap_err();
+    assert_eq!(err.to_string(), "Insufficient space");
 }
 
 #[test]
@@ -245,8 +245,8 @@ fn test_compress_zlib_into_insufficient_space() {
     let data = b"Hello world! This is a test string for zlib compression.";
 
     let mut output = vec![0u8; 10];
-    let result = compressor.compress_zlib_into(data, &mut output);
-    assert!(result.is_err());
+    let err = compressor.compress_zlib_into(data, &mut output).unwrap_err();
+    assert_eq!(err.to_string(), "Insufficient space");
 }
 
 #[test]

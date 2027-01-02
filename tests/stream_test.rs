@@ -337,3 +337,37 @@ fn test_encoder_growing_flushes_and_parallel_transition() {
     }
 }
 
+#[test]
+fn test_encoder_shrinking_parallel_flushes() {
+    // First flush allocates 4 parallel output buffers (1 MiB), second flush needs 2 (400 KiB).
+    let chunk1: Vec<u8> = (0..1024 * 1024)
+        .map(|i: usize| ((i.wrapping_mul(29) ^ (i >> 7)) % 251) as u8)
+        .collect();
+    let chunk2: Vec<u8> = (0..400 * 1024)
+        .map(|i: usize| ((i.wrapping_mul(43) ^ (i >> 5)) % 241) as u8)
+        .collect();
+
+    let mut encoder = DeflateEncoder::new(Vec::new(), 6);
+    encoder.write_all(&chunk1).unwrap();
+    encoder.flush().unwrap();
+    encoder.write_all(&chunk2).unwrap();
+    let compressed = encoder.finish().unwrap();
+
+    let mut expected = chunk1;
+    expected.extend_from_slice(&chunk2);
+
+    let mut decoded = Vec::new();
+    DeflateDecoder::new(Cursor::new(&compressed))
+        .read_to_end(&mut decoded)
+        .unwrap();
+    assert_eq!(decoded, expected);
+
+    let mut ref_out = vec![0u8; expected.len()];
+    let ref_len = libdeflater::Decompressor::new()
+        .deflate_decompress(&compressed, &mut ref_out)
+        .unwrap();
+    assert_eq!(ref_len, expected.len());
+    assert_eq!(ref_out, expected);
+}
+
+

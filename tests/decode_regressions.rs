@@ -1117,3 +1117,124 @@ fn zlib_and_gzip_truncated_footers_and_short_invalid_headers() {
         }
     }
 }
+
+#[test]
+fn streaming_bad_data_is_sticky_and_reset_recovers() {
+    use libdeflate::decompress::DecompressorState;
+
+    // 1. Invalid block type 3 followed by a valid empty final static block.
+    let mut bw_start = BitWriter::new();
+    bw_start.write(0b111, 3); // BFINAL=1, BTYPE=3 (invalid)
+    bw_start.write(0b011, 3); // BFINAL=1, BTYPE=1 (valid static)
+    bw_start.write_huff(0, 7); // EOB
+    let bad_start = bw_start.finish();
+
+    // 2. Stored header with len != !nlen followed by a valid empty stored header.
+    let bad_stored = [0x01u8, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF];
+
+    // 3. Dynamic header with invalid all-zero litlen table followed by trailing bytes.
+    let bad_dynamic = build_dynamic_stream(&vec![0u8; 257], &[1u8], |bw| bw.write(0, 64));
+
+    // 4. Static block with out-of-bounds back-reference followed by EOB.
+    let bad_body = static_match_stream(10, 3, 0, 0);
+
+    let valid = libdeflate::Compressor::new(6)
+        .unwrap()
+        .compress_deflate(b"recovered after reset")
+        .unwrap();
+
+    for (name, input) in [
+        ("start", bad_start.as_slice()),
+        ("stored", bad_stored.as_slice()),
+        ("dynamic", bad_dynamic.as_slice()),
+        ("body", bad_body.as_slice()),
+    ] {
+        let mut dec = Decompressor::new();
+        let mut out = vec![0u8; 64];
+        let mut out_idx = 0;
+
+        let (r1, c1, _) = dec.decompress_streaming(input, &mut out, &mut out_idx);
+        assert_eq!(r1, DecompressResult::BadData, "{name}: first call");
+        assert_eq!(dec.state, DecompressorState::Failed, "{name}: failed state");
+        assert_eq!(dec.bitbuf, 0, "{name}: bitbuf cleared");
+        assert_eq!(dec.bitsleft, 0, "{name}: bitsleft cleared");
+
+        // Retrying on the remaining input must stay Failed and not skip corrupt data.
+        let (r2, c2, p2) = dec.decompress_streaming(&input[c1..], &mut out, &mut out_idx);
+        assert_eq!(
+            (r2, c2, p2),
+            (DecompressResult::BadData, 0, 0),
+            "{name}: retry must stay BadData"
+        );
+        assert_eq!(dec.state, DecompressorState::Failed, "{name}: still Failed");
+
+        // Even with a fresh valid stream, it stays Failed until reset().
+        let mut out_idx2 = 0;
+        assert_eq!(
+            dec.decompress_streaming(&valid, &mut out, &mut out_idx2),
+            (DecompressResult::BadData, 0, 0),
+            "{name}: valid stream without reset must still fail"
+        );
+
+        // Explicit reset() allows decoding a new stream cleanly.
+        dec.reset();
+        assert_eq!(dec.state, DecompressorState::Start, "{name}: reset state");
+        let (r3, c3, p3) = dec.decompress_streaming(&valid, &mut out, &mut out_idx2);
+        assert_eq!(
+            (r3, c3, p3),
+            (DecompressResult::Success, valid.len(), b"recovered after reset".len()),
+            "{name}: decode after reset"
+        );
+        assert_eq!(&out[..p3], b"recovered after reset");
+    }
+}
+
+#[test]
+fn one_shot_zlib_and_gzip_reset_streaming_state_on_early_error() {
+    use libdeflate::decompress::DecompressorState;
+
+    let partial = libdeflate::Compressor::new(6)
+        .unwrap()
+        .compress_deflate(b"partial streaming payload to dirty state")
+        .unwrap();
+
+    for (name, run) in [
+        (
+            "zlib short header",
+            (|d: &mut Decompressor, out: &mut [u8]| d.decompress_zlib(&[0x78], out).0)
+                as fn(&mut Decompressor, &mut [u8]) -> DecompressResult,
+        ),
+        ("zlib bad header", |d, out| {
+            d.decompress_zlib(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00], out)
+                .0
+        }),
+        ("zlib short overhead", |d, out| {
+            d.decompress_zlib(&[0x78, 0x9C, 0x03], out).0
+        }),
+        ("gzip short header", |d, out| {
+            d.decompress_gzip(&[0x1F, 0x8B], out).0
+        }),
+        ("gzip bad magic", |d, out| {
+            d.decompress_gzip(&[0x00; 18], out).0
+        }),
+        ("gzip bad fhcrc", |d, out| {
+            let mut bad = [0x1F, 0x8B, 8, 0x02, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            bad[10] = 0xFF;
+            d.decompress_gzip(&bad, out).0
+        }),
+    ] {
+        let mut dec = Decompressor::new();
+        let mut out = vec![0u8; 64];
+        let mut out_idx = 0;
+        let (r_stream, _, _) = dec.decompress_streaming(&partial[..2], &mut out, &mut out_idx);
+        assert_eq!(r_stream, DecompressResult::ShortInput, "{name}");
+        assert_ne!(dec.state, DecompressorState::Start, "{name}");
+
+        let res = run(&mut dec, &mut out);
+        assert_ne!(res, DecompressResult::Success, "{name}");
+        assert_eq!(dec.state, DecompressorState::Start, "{name}: state not reset");
+        assert_eq!(dec.bitbuf, 0, "{name}: bitbuf not reset");
+        assert_eq!(dec.bitsleft, 0, "{name}: bitsleft not reset");
+    }
+}
+

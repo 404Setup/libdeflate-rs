@@ -120,7 +120,7 @@ impl<W: Write + Send> DeflateEncoder<W> {
         let pool = &self.compressors;
         self.buffer
             .par_chunks(chunk_size)
-            .zip(self.output_buffers.par_iter_mut())
+            .zip(self.output_buffers[..num_chunks].par_iter_mut())
             .enumerate()
             .try_for_each_init(
                 || {

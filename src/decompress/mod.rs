@@ -59,6 +59,7 @@ pub enum DecompressorState {
     UncompressedHeader,
     UncompressedBody { len: usize },
     Done,
+    Failed,
 }
 
 #[derive(Clone)]
@@ -132,6 +133,11 @@ impl Decompressor {
         output: &mut [u8],
     ) -> (DecompressResult, usize, usize) {
         self.decompress_ptr(input, output.as_mut_ptr(), output.len())
+    }
+
+    /// Resets the streaming state so the decompressor can decode a new stream.
+    pub fn reset(&mut self) {
+        self.reset_stream_state();
     }
 
     fn reset_stream_state(&mut self) {
@@ -217,6 +223,9 @@ impl Decompressor {
         output: &mut [u8],
         out_idx: &mut usize,
     ) -> (DecompressResult, usize, usize) {
+        if self.state == DecompressorState::Failed {
+            return (DecompressResult::BadData, 0, 0);
+        }
         if *out_idx > output.len() {
             return (DecompressResult::InsufficientSpace, 0, 0);
         }
@@ -247,7 +256,16 @@ impl Decompressor {
         out_len: usize,
         out_idx: &mut usize,
     ) -> (DecompressResult, usize, usize) {
+        if self.state == DecompressorState::Failed {
+            return (DecompressResult::BadData, 0, 0);
+        }
         let res = unsafe { self.decompress_streaming_ptr_inner(input, out_ptr, out_len, out_idx) };
+        if res.0 == DecompressResult::BadData {
+            self.state = DecompressorState::Failed;
+            self.bitbuf = 0;
+            self.bitsleft = 0;
+            return res;
+        }
         // Clear any uncounted bits loaded past `in_idx` by word refills before returning to the caller.
         self.mask_bitbuf();
         res
@@ -429,6 +447,7 @@ impl Decompressor {
         input: &[u8],
         output: &mut [std::mem::MaybeUninit<u8>],
     ) -> (DecompressResult, usize, usize) {
+        self.reset_stream_state();
         if input.len() < ZLIB_MIN_HEADER_SIZE {
             return (DecompressResult::ShortInput, 0, 0);
         }
@@ -496,6 +515,7 @@ impl Decompressor {
         input: &[u8],
         output: &mut [std::mem::MaybeUninit<u8>],
     ) -> (DecompressResult, usize, usize) {
+        self.reset_stream_state();
         if input.len() < GZIP_MIN_HEADER_SIZE {
             return (DecompressResult::ShortInput, 0, 0);
         }

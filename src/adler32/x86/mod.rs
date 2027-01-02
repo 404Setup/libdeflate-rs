@@ -251,7 +251,9 @@ mod tests {
                                 "avx2_vnni {name} seed={seed:#x} align={align} len={len}"
                             );
                         }
-                        if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw")
+                        if is_x86_feature_detected!("avx512f")
+                            && is_x86_feature_detected!("avx512bw")
+                            && is_x86_feature_detected!("avx2")
                         {
                             assert_eq!(
                                 unsafe { adler32_x86_avx512_bw(seed, s) },
@@ -263,6 +265,7 @@ mod tests {
                             && is_x86_feature_detected!("avx512vnni")
                             && is_x86_feature_detected!("avx512bw")
                             && is_x86_feature_detected!("avx512f")
+                            && is_x86_feature_detected!("avx2")
                         {
                             assert_eq!(
                                 unsafe { adler32_x86_avx512_vnni(seed, s) },

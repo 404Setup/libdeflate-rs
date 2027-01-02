@@ -28,7 +28,7 @@ impl Compressor {
     }
 
     pub fn compress_deflate_into(&mut self, data: &[u8], output: &mut [u8]) -> io::Result<usize> {
-        self.compress_into_helper(data, output, "Insufficient space", |c, data, out| {
+        self.compress_into_helper(data, output, |c, data, out| {
             let (res, size, _) = c.compress(data, out, FlushMode::Finish);
             (res, size)
         })
@@ -40,9 +40,7 @@ impl Compressor {
     }
 
     pub fn compress_zlib_into(&mut self, data: &[u8], output: &mut [u8]) -> io::Result<usize> {
-        self.compress_into_helper(data, output, "Compression failed", |c, data, out| {
-            c.compress_zlib(data, out)
-        })
+        self.compress_into_helper(data, output, |c, data, out| c.compress_zlib(data, out))
     }
 
     pub fn compress_gzip(&mut self, data: &[u8]) -> io::Result<Vec<u8>> {
@@ -51,9 +49,7 @@ impl Compressor {
     }
 
     pub fn compress_gzip_into(&mut self, data: &[u8], output: &mut [u8]) -> io::Result<usize> {
-        self.compress_into_helper(data, output, "Compression failed", |c, data, out| {
-            c.compress_gzip(data, out)
-        })
+        self.compress_into_helper(data, output, |c, data, out| c.compress_gzip(data, out))
     }
 
     pub fn deflate_compress_bound(&mut self, size: usize) -> usize {
@@ -99,7 +95,6 @@ impl Compressor {
         &mut self,
         data: &[u8],
         output: &mut [u8],
-        error_msg: &str,
         f: F,
     ) -> io::Result<usize>
     where
@@ -122,7 +117,8 @@ impl Compressor {
                 assert!(size <= output.len());
                 Ok(size)
             }
-            _ => Err(io::Error::other(error_msg)),
+            CompressResult::InsufficientSpace => Err(io::Error::other("Insufficient space")),
+            CompressResult::InternalError => Err(io::Error::other("Compression failed")),
         }
     }
 }

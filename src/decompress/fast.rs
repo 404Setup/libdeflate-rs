@@ -333,6 +333,7 @@ unsafe fn copy_match_fast(out_next: *mut u8, offset: usize, length: usize) {
 
     #[cfg(all(
         target_arch = "x86_64",
+        target_feature = "sse2",
         not(all(target_arch = "aarch64", target_feature = "neon")),
         not(all(target_arch = "wasm32", target_feature = "simd128"))
     ))]
@@ -413,7 +414,7 @@ unsafe fn copy_match_fast(out_next: *mut u8, offset: usize, length: usize) {
     #[cfg(not(any(
         all(target_arch = "aarch64", target_feature = "neon"),
         all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64"
+        all(target_arch = "x86_64", target_feature = "sse2")
     )))]
     unsafe {
         copy_match_scalar(out_next, offset, length);

@@ -10,7 +10,7 @@ use super::{
 use crate::adler32::{reduce_mod_65521, reduce_mod_65521_u64};
 
 #[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2")]
 unsafe fn adler32_avx512_vnni_partial(
     s1: u32,
     s2: u32,
@@ -43,7 +43,7 @@ unsafe fn adler32_avx512_vnni_partial(
     (new_s1, new_s2)
 }
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2")]
 pub unsafe fn adler32_x86_avx512_vnni(adler: u32, p: &[u8]) -> u32 {
     let mut s1 = adler & 0xFFFF;
     let mut s2 = adler >> 16;
@@ -306,7 +306,7 @@ pub unsafe fn adler32_x86_avx512_vnni(adler: u32, p: &[u8]) -> u32 {
 /// AVX-512BW (without VNNI) Adler-32 for CPUs such as Skylake-X / Cascade Lake.
 /// Uses `[16..1] * 4` weights with 4-way `i16` accumulation before a single `vpmaddwd`,
 /// restoring the `+48/+32/+16` lane weights once per 5504-byte block from `v_s1`.
-#[target_feature(enable = "avx512f,avx512bw")]
+#[target_feature(enable = "avx512f,avx512bw,avx2")]
 pub unsafe fn adler32_x86_avx512_bw(adler: u32, p: &[u8]) -> u32 {
     let mut s1 = adler & 0xFFFF;
     let mut s2 = adler >> 16;
