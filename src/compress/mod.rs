@@ -291,12 +291,12 @@ impl Compressor {
                     .try_reserve(num_chunks - self.output_buffers.len())
                     .is_err()
                 {
-                    return (CompressResult::InsufficientSpace, 0, 0);
+                    return (CompressResult::InternalError, 0, 0);
                 }
                 while self.output_buffers.len() < num_chunks {
                     let mut buf = Vec::new();
                     if buf.try_reserve_exact(chunk_bound).is_err() {
-                        return (CompressResult::InsufficientSpace, 0, 0);
+                        return (CompressResult::InternalError, 0, 0);
                     }
                     self.output_buffers.push(buf);
                 }
@@ -350,7 +350,7 @@ impl Compressor {
                 );
 
             if par_res.is_err() {
-                return (CompressResult::InsufficientSpace, 0, 0);
+                return (CompressResult::InternalError, 0, 0);
             }
 
             let mut out_idx = 0;

@@ -30,18 +30,15 @@ fn repro_lvl3_300k() {
 
     let mut ref_d = libdeflater::Decompressor::new();
     let mut rbuf = vec![0u8; data.len()];
-    match ref_d.deflate_decompress(&cbuf[..clen], &mut rbuf) {
-        Ok(n) => {
-            println!("[DEBUG_LOG] libdeflater ok n={}", n);
-            assert_eq!(&rbuf[..n], &data[..], "libdeflater output mismatch");
-        }
-        Err(e) => println!("[DEBUG_LOG] libdeflater err={:?} => our COMPRESSOR is buggy", e),
-    }
+    let rn = ref_d
+        .deflate_decompress(&cbuf[..clen], &mut rbuf)
+        .expect("libdeflater decompression failed");
+    assert_eq!(&rbuf[..rn], &data[..], "libdeflater output mismatch");
 
     let mut d = Decompressor::new();
     let mut dbuf = vec![0u8; data.len()];
-    match d.decompress_deflate_into(&cbuf[..clen], &mut dbuf) {
-        Ok(n) => println!("[DEBUG_LOG] ours ok n={}", n),
-        Err(e) => println!("[DEBUG_LOG] ours err={:?}", e),
-    }
+    let dn = d
+        .decompress_deflate_into(&cbuf[..clen], &mut dbuf)
+        .expect("libdeflate decompression failed");
+    assert_eq!(&dbuf[..dn], &data[..], "libdeflate output mismatch");
 }

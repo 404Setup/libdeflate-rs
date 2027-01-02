@@ -1238,3 +1238,41 @@ fn one_shot_zlib_and_gzip_reset_streaming_state_on_early_error() {
     }
 }
 
+#[test]
+fn one_shot_truncated_block_header_returns_short_input() {
+    let mut out = [0u8; 64];
+
+    // Empty raw DEFLATE input is truncated before the 3-bit block header.
+    assert_eq!(
+        Decompressor::new().decompress(&[], &mut out).0,
+        DecompressResult::ShortInput
+    );
+    assert_eq!(
+        Decompressor::new()
+            .decompress_streaming(&[], &mut out, &mut 0)
+            .0,
+        DecompressResult::ShortInput
+    );
+
+    // Valid non-final empty stored block followed by EOF (truncated before next block header).
+    let non_final_only = [0x00u8, 0x00, 0x00, 0xFF, 0xFF];
+    assert_eq!(
+        Decompressor::new().decompress(&non_final_only, &mut out).0,
+        DecompressResult::ShortInput
+    );
+    assert_eq!(
+        Decompressor::new()
+            .decompress_streaming(&non_final_only, &mut out, &mut 0)
+            .0,
+        DecompressResult::ShortInput
+    );
+
+    // Same inter-block truncation inside a zlib wrapper must also report ShortInput.
+    let zlib_non_final_only = [0x78u8, 0x9C, 0x00, 0x00, 0x00, 0xFF, 0xFF];
+    assert_eq!(
+        Decompressor::new()
+            .decompress_zlib(&zlib_non_final_only, &mut out)
+            .0,
+        DecompressResult::ShortInput
+    );
+}

@@ -159,8 +159,10 @@ impl MatchFinder {
     }
 
     pub fn advance(&mut self, len: usize) {
-        self.base_offset += len;
-        if self.base_offset.saturating_sub(self.hash_base) > HASH_SLIDE_STEP * 2 {
+        self.base_offset = self.base_offset.saturating_add(len);
+        if self.base_offset < self.hash_base
+            || self.base_offset - self.hash_base > HASH_SLIDE_STEP * 2
+        {
             self.hash3_tab.fill(HASH_EMPTY);
             self.hash4_tab.fill(HASH_EMPTY);
             self.hash_base = self.base_offset;
@@ -186,6 +188,7 @@ impl MatchFinder {
         let abs_pos = self.base_offset + pos;
         self.ensure_hash_range(abs_pos);
         let rel_i16 = (abs_pos - self.hash_base) as i16;
+        let rel_i32 = rel_i16 as i32;
         let min_valid_abs = self
             .base_offset
             .max(abs_pos.saturating_sub(DEFLATE_MAX_MATCH_OFFSET));
@@ -199,7 +202,7 @@ impl MatchFinder {
             let h3 = (v3.wrapping_mul(HASH_MULT) >> (32 - HASH3_ORDER)) as usize;
             let cur3 = *self.hash3_tab.get_unchecked(h3) as i32;
             *self.hash3_tab.get_unchecked_mut(h3) = rel_i16;
-            if cur3 >= min_valid_i32 {
+            if cur3 >= min_valid_i32 && cur3 < rel_i32 {
                 let p_abs = self.hash_base.wrapping_add_signed(cur3 as isize);
                 let p_rel = p_abs - self.base_offset;
                 let match_ptr = data.as_ptr().add(p_rel);
@@ -231,7 +234,7 @@ impl MatchFinder {
         let cur4 = *self.hash4_tab.get_unchecked(h4) as i32;
         *self.hash4_tab.get_unchecked_mut(h4) = rel_i16;
 
-        let prev_val = if cur4 >= min_valid_i32 {
+        let prev_val = if cur4 >= min_valid_i32 && cur4 < rel_i32 {
             let p_abs = self.hash_base.wrapping_add_signed(cur4 as isize);
             (abs_pos - p_abs) as u16
         } else {
@@ -244,7 +247,7 @@ impl MatchFinder {
         let mut best_len = 0usize;
         let mut best_offset = 0usize;
 
-        if COLLECT_ALL && cur3 >= min_valid_i32 {
+        if COLLECT_ALL && cur3 >= min_valid_i32 && cur3 < rel_i32 {
             let p_abs = self.hash_base.wrapping_add_signed(cur3 as isize);
             let p_rel = p_abs - self.base_offset;
             let match_ptr = data.as_ptr().add(p_rel);
@@ -256,7 +259,7 @@ impl MatchFinder {
             }
         }
 
-        if cur4 >= min_valid_i32 && max_depth > 0 {
+        if cur4 >= min_valid_i32 && cur4 < rel_i32 && max_depth > 0 {
             let mut cur_abs = self.hash_base.wrapping_add_signed(cur4 as isize);
             let mut depth = 0usize;
             let mut depth_limit = max_depth;
@@ -318,7 +321,7 @@ impl MatchFinder {
         }
 
         // For greedy find_match, defer the random cur3 read until hash4 fails to find any >= 4 match.
-        if !COLLECT_ALL && best_len == 0 && cur3 >= min_valid_i32 {
+        if !COLLECT_ALL && best_len == 0 && cur3 >= min_valid_i32 && cur3 < rel_i32 {
             let p_abs = self.hash_base.wrapping_add_signed(cur3 as isize);
             let p_rel = p_abs - self.base_offset;
             let match_ptr = data.as_ptr().add(p_rel);
@@ -372,6 +375,7 @@ impl MatchFinder {
             let abs_pos = self.base_offset + pos;
             self.ensure_hash_range(abs_pos);
             let rel_i16 = (abs_pos - self.hash_base) as i16;
+            let rel_i32 = rel_i16 as i32;
             if pos + 4 <= data.len() {
                 let v4_le = u32::from_le((src as *const u32).read_unaligned());
                 let h3 = ((v4_le & 0xFFFFFF).wrapping_mul(HASH_MULT) >> (32 - HASH3_ORDER)) as usize;
@@ -384,7 +388,7 @@ impl MatchFinder {
                     .max(abs_pos.saturating_sub(DEFLATE_MAX_MATCH_OFFSET))
                     as isize
                     - self.hash_base as isize) as i32;
-                let val = if cur4 >= min_valid_i32 {
+                let val = if cur4 >= min_valid_i32 && cur4 < rel_i32 {
                     let p_abs = self.hash_base.wrapping_add_signed(cur4 as isize);
                     (abs_pos - p_abs) as u16
                 } else {
@@ -448,7 +452,7 @@ impl MatchFinder {
                     let cur4 = *h4_base.add(h4) as i32;
                     *h4_base.add(h4) = rel_i16;
 
-                    let val = if cur4 >= min_valid_i32 {
+                    let val = if cur4 >= min_valid_i32 && cur4 < rel_i16 as i32 {
                         (rel_i16 as i32 - cur4) as u16
                     } else {
                         0
@@ -468,7 +472,10 @@ impl MatchFinder {
         }
 
         for i in batch_count..count {
-            self.skip_match(data, pos + i);
+            let Some(p) = pos.checked_add(i) else {
+                break;
+            };
+            self.skip_match(data, p);
         }
     }
 }
@@ -562,5 +569,26 @@ mod tests {
         mf.advance(100_000);
         mf.prepare(64);
         assert_eq!(mf.find_match(&data[..64], 0, 64, 258), (0, 0));
+    }
+
+    #[test]
+    fn test_hash_chain_duplicate_pos_and_skip_overflow() {
+        let mut mf = MatchFinder::new();
+        let data = b"abcdefabcdefabcdef";
+        mf.prepare(data.len());
+        assert_eq!(mf.find_match(data, 6, 32, 258), (0, 0));
+        // Re-querying the same or an earlier position must never return offset 0 or underflow.
+        assert_eq!(mf.find_match(data, 6, 32, 258), (0, 0));
+        assert_eq!(mf.find_match(data, 0, 32, 258), (0, 0));
+        let mut matches = Vec::new();
+        assert_eq!(mf.find_matches_packed(data, 6, 32, 258, &mut matches), (12, 6));
+        assert_eq!(mf.find_matches_packed(data, 6, 32, 258, &mut matches), (0, 0));
+        // Tail len-3 path at duplicate position.
+        let tail = data.len() - 3;
+        assert_eq!(mf.find_match(data, tail, 32, 258), (0, 0));
+        assert_eq!(mf.find_match(data, tail, 32, 258), (0, 0));
+        // skip_positions near usize::MAX must not overflow.
+        mf.skip_positions(data, usize::MAX - 1, 8);
+        mf.skip_positions(data, usize::MAX, 4);
     }
 }

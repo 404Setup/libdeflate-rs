@@ -61,10 +61,10 @@ impl BatchDecompressor {
             .par_iter()
             .enumerate()
             .map_init(
-                || (Decompressor::new(), Vec::new()),
-                |(decompressor, buffer), (i, &input)| {
+                Decompressor::new,
+                |decompressor, (i, &input)| {
                     let &max_size = max_out_sizes.get(i)?;
-                    buffer.clear();
+                    let mut buffer = Vec::new();
                     buffer.try_reserve_exact(max_size).ok()?;
                     let buf_slice = &mut buffer.spare_capacity_mut()[..max_size];
 
@@ -75,7 +75,7 @@ impl BatchDecompressor {
                         unsafe {
                             buffer.set_len(size);
                         }
-                        Some(std::mem::take(buffer))
+                        Some(buffer)
                     } else {
                         None
                     }

@@ -124,3 +124,31 @@ fn test_batch_decompress_insufficient_buffer() {
     assert_eq!(decompressed.len(), 1);
     assert_eq!(decompressed[0], None);
 }
+
+#[test]
+fn test_batch_failed_large_item_does_not_leak_capacity() {
+    let small = BatchCompressor::new(6).compress_batch(&[b"hi"]);
+    let bad: &[u8] = &[0xFF, 0xFF, 0xFF, 0xFF];
+    let mut inputs = Vec::new();
+    let mut sizes = Vec::new();
+    for _ in 0..16 {
+        inputs.push(bad);
+        sizes.push(4 * 1024 * 1024);
+        inputs.push(small[0].as_slice());
+        sizes.push(2);
+    }
+    let results = BatchDecompressor::new().decompress_batch(&inputs, &sizes);
+    for (i, res) in results.into_iter().enumerate() {
+        if i % 2 == 0 {
+            assert!(res.is_none());
+        } else {
+            let v = res.expect("valid item must decompress");
+            assert_eq!(v, b"hi");
+            assert!(
+                v.capacity() < 1024,
+                "small batch output leaked huge capacity: {}",
+                v.capacity()
+            );
+        }
+    }
+}

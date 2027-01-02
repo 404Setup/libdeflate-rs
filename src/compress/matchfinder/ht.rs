@@ -41,7 +41,7 @@ impl HtMatchFinder {
     }
 
     pub fn advance(&mut self, len: usize) {
-        self.base_offset += len;
+        self.base_offset = self.base_offset.saturating_add(len);
     }
 
     pub fn find_match(&mut self, data: &[u8], pos: usize) -> (usize, usize) {

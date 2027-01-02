@@ -444,7 +444,7 @@ pub(crate) unsafe fn decompress_fast_ptr(
     while !is_final_block {
         refill_bits!(input, in_idx, bitbuf, bitsleft);
         if bitsleft < 3 {
-            return (DecompressResult::BadData, 0, 0);
+            return (DecompressResult::ShortInput, in_idx, out_idx);
         }
         is_final_block = (bitbuf & 1) != 0;
         let block_type = ((bitbuf >> 1) & 3) as u8;

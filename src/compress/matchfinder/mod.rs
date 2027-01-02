@@ -120,7 +120,10 @@ pub trait MatchFinderTrait {
         nice_len: usize,
     ) {
         for i in 0..count {
-            self.skip_match(data, pos + i, max_depth, nice_len);
+            let Some(p) = pos.checked_add(i) else {
+                break;
+            };
+            self.skip_match(data, p, max_depth, nice_len);
         }
     }
     fn find_matches_packed(

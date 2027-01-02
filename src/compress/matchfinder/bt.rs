@@ -103,7 +103,7 @@ impl BtMatchFinder {
     }
 
     pub fn advance(&mut self, len: usize) {
-        self.base_offset += len;
+        self.base_offset = self.base_offset.saturating_add(len);
         self.min_cut_len = usize::MAX;
     }
 
@@ -123,6 +123,7 @@ impl BtMatchFinder {
 
         let src = data.as_ptr().add(pos);
         let abs_pos = self.base_offset + pos;
+        let abs_pos_i32 = abs_pos as i32;
         let min_valid_pos = self
             .base_offset
             .max(abs_pos.saturating_sub(MATCHFINDER_WINDOW_SIZE - 1)) as i32;
@@ -135,8 +136,8 @@ impl BtMatchFinder {
             let h3_entry = self.hash3_tab.get_unchecked_mut(h3);
             let cur_node_3 = h3_entry[0];
             let cur_node_3_2 = h3_entry[1];
-            *h3_entry = [abs_pos as i32, cur_node_3];
-            if cur_node_3 >= min_valid_pos {
+            *h3_entry = [abs_pos_i32, cur_node_3];
+            if cur_node_3 >= min_valid_pos && cur_node_3 < abs_pos_i32 {
                 let p_abs = cur_node_3 as usize;
                 let match_ptr = data.as_ptr().add(p_abs - self.base_offset);
                 if *match_ptr == *src
@@ -147,7 +148,7 @@ impl BtMatchFinder {
                     return visitor;
                 }
             }
-            if cur_node_3_2 >= min_valid_pos {
+            if cur_node_3_2 >= min_valid_pos && cur_node_3_2 < abs_pos_i32 {
                 let p2_abs = cur_node_3_2 as usize;
                 let match_ptr_2 = data.as_ptr().add(p2_abs - self.base_offset);
                 if *match_ptr_2 == *src
@@ -167,9 +168,9 @@ impl BtMatchFinder {
         let h3_entry = self.hash3_tab.get_unchecked_mut(h3);
         let cur_node_3 = h3_entry[0];
         let cur_node_3_2 = h3_entry[1];
-        *h3_entry = [abs_pos as i32, cur_node_3];
+        *h3_entry = [abs_pos_i32, cur_node_3];
 
-        if cur_node_3 >= min_valid_pos {
+        if cur_node_3 >= min_valid_pos && cur_node_3 < abs_pos_i32 {
             let p_abs = cur_node_3 as usize;
             let match_ptr = data.as_ptr().add(p_abs - self.base_offset);
             if *match_ptr == *src
@@ -177,7 +178,7 @@ impl BtMatchFinder {
                 && *match_ptr.add(2) == *src.add(2)
             {
                 visitor.on_hash3_match(3, abs_pos - p_abs);
-            } else if cur_node_3_2 >= min_valid_pos {
+            } else if cur_node_3_2 >= min_valid_pos && cur_node_3_2 < abs_pos_i32 {
                 let p2_abs = cur_node_3_2 as usize;
                 let match_ptr_2 = data.as_ptr().add(p2_abs - self.base_offset);
                 if *match_ptr_2 == *src
@@ -187,15 +188,24 @@ impl BtMatchFinder {
                     visitor.on_hash3_match(3, abs_pos - p2_abs);
                 }
             }
+        } else if cur_node_3_2 >= min_valid_pos && cur_node_3_2 < abs_pos_i32 {
+            let p2_abs = cur_node_3_2 as usize;
+            let match_ptr_2 = data.as_ptr().add(p2_abs - self.base_offset);
+            if *match_ptr_2 == *src
+                && *match_ptr_2.add(1) == *src.add(1)
+                && *match_ptr_2.add(2) == *src.add(2)
+            {
+                visitor.on_hash3_match(3, abs_pos - p2_abs);
+            }
         }
 
         let mut cur_node = *self.hash4_tab.get_unchecked(h4);
-        *self.hash4_tab.get_unchecked_mut(h4) = abs_pos as i32;
+        *self.hash4_tab.get_unchecked_mut(h4) = abs_pos_i32;
 
         let child_base = self.child_tab.as_mut_ptr().cast::<i32>();
         let child_idx = abs_pos & (MATCHFINDER_WINDOW_SIZE - 1);
         let root_ptr = child_base.add(child_idx * 2);
-        if cur_node < min_valid_pos || max_depth == 0 {
+        if cur_node < min_valid_pos || cur_node >= abs_pos_i32 || max_depth == 0 {
             *root_ptr = -1;
             *root_ptr.add(1) = -1;
             return visitor;
@@ -238,7 +248,7 @@ impl BtMatchFinder {
                 cur_node = *pending_gt;
             }
 
-            if cur_node < min_valid_pos {
+            if cur_node < min_valid_pos || cur_node >= p_abs as i32 {
                 *pending_lt = -1;
                 *pending_gt = -1;
                 return visitor;
@@ -298,21 +308,23 @@ impl BtMatchFinder {
     unsafe fn skip_positions_generic<M: MatchLen>(
         &mut self,
         data: &[u8],
-        mut pos: usize,
+        pos: usize,
         count: usize,
         max_depth: usize,
         nice_len: usize,
     ) {
-        for _ in 0..count {
+        for i in 0..count {
+            let Some(p) = pos.checked_add(i) else {
+                break;
+            };
             self.advance_one_byte_generic::<M, _>(
                 data,
-                pos,
+                p,
                 DEFLATE_MAX_MATCH_LEN,
                 nice_len,
                 max_depth,
                 NoOpVisitor,
             );
-            pos += 1;
         }
     }
 
@@ -489,5 +501,26 @@ mod tests {
         bt.min_cut_len = 4;
         bt.advance(data.len());
         assert_eq!(bt.min_cut_len, usize::MAX);
+    }
+
+    #[test]
+    fn test_bt_duplicate_pos_and_skip_overflow() {
+        let mut bt = BtMatchFinder::new();
+        let data = b"abcdefabcdefabcdef";
+        bt.prepare(data.len());
+        assert_eq!(bt.find_match(data, 6, 32, 258), (0, 0));
+        // Re-querying the same or an earlier position must not self-loop, underflow, or yield offset 0.
+        assert_eq!(bt.find_match(data, 6, 32, 258), (0, 0));
+        assert_eq!(bt.find_match(data, 0, 32, 258), (0, 0));
+        assert_eq!(bt.find_match(data, 6, 32, 258), (12, 6));
+        // Second query at pos 6 skips self (6) in hash3_tab[0] and legitimately finds pos 0 in hash3_tab[1].
+        assert_eq!(bt.find_match(data, 6, 32, 258), (3, 6));
+        // Tail len-3 path at duplicate position.
+        let tail = data.len() - 3;
+        assert_eq!(bt.find_match(data, tail, 32, 258), (0, 0));
+        assert_eq!(bt.find_match(data, tail, 32, 258), (0, 0));
+        // skip_positions near usize::MAX must not overflow.
+        bt.skip_positions(data, usize::MAX - 1, 8, 32, 258);
+        bt.skip_positions(data, usize::MAX, 4, 32, 258);
     }
 }
